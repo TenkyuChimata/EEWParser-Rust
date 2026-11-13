@@ -3,6 +3,13 @@ name = "EEWParser-Rust"
 version = "2.0.0"
 edition = "2024"
 
+description = "Rust library and CLI for parsing Japan Meteorological Agency (JMA) Earthquake Early Warning XML and Telegram messages."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/TenkyuChimata/EEWParser-Rust"
+readme = "README.md"
+keywords = ["earthquake", "eew", "jma", "xml", "telegram"]
+categories = ["parser-implementations", "command-line-utilities"]
+
 [lib]
 name = "eew_parser"
 path = "src/lib.rs"
