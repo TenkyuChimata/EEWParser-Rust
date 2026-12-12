@@ -2,16 +2,20 @@
 //! Any message built from a reference in lifecycle tests is explicitly synthetic.
 use eew_parser::*;
 use serde_json::Value;
-use std::{fs, path::Path};
-fn observed() -> Vec<EewInformation> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/observed/20261016123810");
+use std::{fs, sync::OnceLock};
+
+fn observed() -> &'static [EewInformation] {
+    static MESSAGES: OnceLock<Vec<EewInformation>> = OnceLock::new();
+    MESSAGES.get_or_init(load_observed)
+}
+
+fn load_observed() -> Vec<EewInformation> {
+    let manifest: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/observed/manifest.json")).unwrap();
     let mut all = Vec::new();
-    for e in fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let original: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    for entry in manifest {
+        let path = entry["path"].as_str().unwrap();
+        let original: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let typed: EewInformation = serde_json::from_value(original.clone()).unwrap();
         // Complete field-value equality, including nested arrays, names, codes,
         // ranges, nulls, missing fields, LPGM and comments, in all 43 documents.
@@ -20,15 +24,10 @@ fn observed() -> Vec<EewInformation> {
         expected.as_object_mut().unwrap().remove("_schema");
         let mut actual = serde_json::to_value(&typed).unwrap();
         actual.as_object_mut().unwrap().remove("product");
-        assert_eq!(actual, expected, "{}", p.display());
+        assert_eq!(actual, expected, "{path}");
         assert_eq!(typed.product(), Product::GroundMotionForecast);
         all.push(typed);
     }
-    all.sort_by(|a, b| {
-        a.message_time()
-            .cmp(&b.message_time())
-            .then_with(|| a.serial().cmp(&b.serial()))
-    });
     assert_eq!(all.len(), 43);
     all
 }
@@ -110,7 +109,7 @@ fn full_observed_sequence_tracker_accepts_same_second_distinct_serials_and_late_
 #[test]
 fn actual_cancel_telegram_does_not_guess_which_xml_product_to_cancel() {
     let all = observed();
-    let cancel=parse_telegram(b"39 03 10 261016124850 C11 261016123810 ND20261016123810 NCN037 JD////////////// JN/// /// //// ///// /// // // RK///// RT///// RC///// 9999=").unwrap();
+    let cancel = parse_telegram(include_bytes!("fixtures/observed/cancellation.telegram")).unwrap();
     let mut tracker = EventTracker::new();
     assert_eq!(tracker.observe(&all[36]), EventDecision::Accepted);
     assert_eq!(tracker.observe(&all[41]), EventDecision::Final);
@@ -242,18 +241,29 @@ fn unknown_serial_is_not_a_zero_watermark_and_retention_is_explicit() {
 }
 
 #[test]
-fn synthetic_xml_for_every_observed_report_matches_all_representable_reference_fields() {
-    for m in observed() {
-        let name = format!(
-            "{:02}-{}.xml",
-            m.serial().unwrap(),
-            if m.is_canceled() { "cancel" } else { "report" }
-        );
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/synthetic/20261016123810")
-            .join(&name);
-        let parsed = parse_xml(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(parsed.header, m.header, "{name}");
+fn synthetic_xml_matches_the_observed_payloads() {
+    let manifest: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/observed/manifest.json")).unwrap();
+    for (entry, m) in manifest.iter().zip(observed()) {
+        let exact = entry["syntheticXml"].as_str();
+        let name = exact.or_else(|| entry["samePayloadAs"].as_str()).unwrap();
+        let parsed = parse_xml(&fs::read(name).unwrap()).unwrap();
+        let mut header = m.header.clone();
+        // Repeated synthetic payloads share a single XML representative.
+        // The four evolving fields are checked on the original JSON sequence.
+        if exact.is_none() {
+            header
+                .press_date_time
+                .clone_from(&parsed.header.press_date_time);
+            header
+                .report_date_time
+                .clone_from(&parsed.header.report_date_time);
+            header
+                .target_date_time
+                .clone_from(&parsed.header.target_date_time);
+            header.serial_no.clone_from(&parsed.header.serial_no);
+        }
+        assert_eq!(parsed.header, header, "{name}");
         let mut actual = parsed.body;
         actual.next_advisory = None;
         assert_eq!(actual, m.body, "{name}");

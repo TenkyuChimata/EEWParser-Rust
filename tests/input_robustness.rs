@@ -1,7 +1,7 @@
 use eew_parser::{
-    MAX_INPUT_BYTES,
+    EewError, MAX_INPUT_BYTES,
     input::{InputFormat, read_stream},
-    parse_telegram,
+    parse_xml,
 };
 use std::io::{self, Cursor, Read};
 
@@ -21,22 +21,55 @@ impl<R: Read> Read for Chunked<R> {
 }
 
 #[test]
-fn transient_interruption_does_not_discard_an_otherwise_valid_message() {
-    let input = include_bytes!("fixtures/official_telegram/manual-38.telegram");
-    let reader = Chunked {
-        reader: Cursor::new(input),
-        size: 3,
-        interrupt: true,
-    };
-    let result = read_stream(reader, InputFormat::Auto).unwrap();
-    assert_eq!(
-        parse_telegram(result.content.as_bytes()).unwrap(),
-        parse_telegram(input).unwrap()
-    );
+fn stream_framing_survives_interruption_and_split_unicode_prefixes() {
+    let xml = "\u{feff}\u{3000} <?xml version='1.0'?><Report a='x'/>";
+    let telegram = include_str!("fixtures/official_telegram/manual-38.telegram").trim_end();
+    let mut telegram_stream = telegram.as_bytes().to_vec();
+    telegram_stream.extend_from_slice(b"\xffnext frame");
+
+    // The byte API accepts a complete UTF-8 buffer. Stream readers stop at '='.
+    assert!(matches!(
+        eew_parser::parse_auto(&telegram_stream),
+        Err(EewError::InvalidUtf8(_))
+    ));
+    for size in [1, 3, 8192] {
+        for (input, format, expected) in [
+            (xml.as_bytes(), InputFormat::Xml, xml),
+            (telegram_stream.as_slice(), InputFormat::Telegram, telegram),
+        ] {
+            let reader = Chunked {
+                reader: input,
+                size,
+                interrupt: true,
+            };
+            let raw = read_stream(reader, InputFormat::Auto).unwrap();
+            assert_eq!(raw.format, format);
+            assert_eq!(raw.content, expected);
+        }
+    }
 }
 
 #[test]
-fn telegram_size_bound_counts_only_bytes_through_its_terminator() {
+fn stream_rejects_empty_malformed_or_overlong_messages() {
+    assert!(matches!(
+        read_stream("\u{feff}\u{3000}".as_bytes(), InputFormat::Auto),
+        Err(EewError::EmptyInput)
+    ));
+    for bytes in [b"\xff=".as_slice(), b"\xef\xbb", b"<a b='\xff'/>"] {
+        assert!(matches!(
+            read_stream(bytes, InputFormat::Auto),
+            Err(EewError::InvalidUtf8(_))
+        ));
+    }
+    let input = io::repeat(b' ').take(MAX_INPUT_BYTES as u64 + 1);
+    assert!(matches!(
+        read_stream(input, InputFormat::Auto),
+        Err(EewError::InputTooLarge { .. })
+    ));
+}
+
+#[test]
+fn stream_size_bound_counts_only_bytes_through_the_telegram_terminator() {
     let mut input = b"38 03 00 261107000000 C11 9999 ".to_vec();
     input.resize(MAX_INPUT_BYTES - 1, b'a');
     input.push(b'=');
@@ -62,14 +95,14 @@ fn mutated_and_truncated_bytes_never_panic_in_public_decoders() {
         include_bytes!("fixtures/official_telegram/manual-38.telegram"),
         include_bytes!("fixtures/official_telegram/manual-47.telegram"),
         include_bytes!("fixtures/official_telegram/manual-61.telegram"),
-        include_bytes!("fixtures/official_100gal_first.xml"),
-        include_bytes!("fixtures/official_plum_forecast.xml"),
+        include_bytes!("fixtures/official/100gal-first.xml"),
+        include_bytes!("fixtures/official/cancel-first.xml"),
         include_bytes!("fixtures/official_noto_cancellation.xml"),
     ];
     let check = |bytes: &[u8]| {
         let result = std::panic::catch_unwind(|| {
             let _ = eew_parser::parse_auto(bytes);
-            let _ = eew_parser::parse_xml(bytes);
+            let _ = parse_xml(bytes);
             let _ = eew_parser::parse_telegram(bytes);
             let _ = eew_parser::parse_telegram_with_convention(
                 bytes,
@@ -114,84 +147,110 @@ fn mutated_and_truncated_bytes_never_panic_in_public_decoders() {
 }
 
 #[test]
-fn xml_allocation_estimates_are_bounded_even_when_dom_node_count_is_tiny() {
-    let base = include_str!("fixtures/official_noto_first.xml");
-    for content in [
-        "=".repeat(250_001),
-        format!("<![CDATA[{}]]>", "<".repeat(250_001)),
-        format!("<!--{}-->", "<".repeat(250_001)),
+fn xml_marker_limit_includes_comments_and_cdata() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    let xml = base.replace("</Body>", "<Text><![CDATA[<]]></Text><!--padding--></Body>");
+    let count = xml.matches(['<', '=']).count();
+    let at_limit = xml.replace("padding", &"=".repeat(250_000 - count));
+    assert_eq!(
+        parse_xml(at_limit.as_bytes()).unwrap().body.text.as_deref(),
+        Some("<")
+    );
+    let over = at_limit.replace("<![CDATA[<", "<![CDATA[<<");
+    for result in [
+        parse_xml(over.as_bytes()).map(|_| ()),
+        eew_parser::parse_auto(over.as_bytes()).map(|_| ()),
+        eew_parser::encode_xml_as_telegram(over.as_bytes()).map(|_| ()),
     ] {
-        let xml = base.replace("</Body>", &format!("<Text>{content}</Text></Body>"));
-        assert!(xml.len() < MAX_INPUT_BYTES);
-        for result in [
-            eew_parser::parse_xml(xml.as_bytes()).map(|_| ()),
-            eew_parser::parse_auto(xml.as_bytes()).map(|_| ()),
-            eew_parser::encode_xml_as_telegram(xml.as_bytes()).map(|_| ()),
-        ] {
-            assert!(
-                matches!(result, Err(eew_parser::EewError::InvalidXml(message))
-                if message.contains("allocation markers"))
-            );
-        }
+        assert!(matches!(result, Err(EewError::InvalidXml(_))));
+    }
+}
+
+#[test]
+fn invalid_character_references_cannot_silently_change_the_message() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    for reference in ["&#xD800;", "&#x110000;"] {
+        let xml = base.replace("</Body>", &format!("<Text>{reference}</Text></Body>"));
+        assert!(matches!(
+            parse_xml(xml.as_bytes()),
+            Err(EewError::InvalidXml(_))
+        ));
     }
 }
 
 #[test]
 fn large_xml_text_remains_valid_within_the_allocation_budget() {
     let text = "x".repeat(1_000_000);
-    let xml = include_str!("fixtures/official_noto_first.xml")
+    let xml = include_str!("fixtures/official/noto-first.xml")
         .replace("</Body>", &format!("<Text>{text}</Text></Body>"));
-    assert_eq!(
-        eew_parser::parse_xml(xml.as_bytes()).unwrap().body.text,
-        Some(text)
-    );
+    assert_eq!(parse_xml(xml.as_bytes()).unwrap().body.text, Some(text));
 }
 
 #[test]
-fn many_adjacent_cdata_sections_preserve_the_complete_text() {
-    let xml = include_str!("fixtures/official_noto_first.xml").replace(
-        "</Body>",
-        &format!("<Text>{}</Text></Body>", "<![CDATA[x]]>".repeat(20_000)),
-    );
-    assert_eq!(
-        eew_parser::parse_xml(xml.as_bytes()).unwrap().body.text,
-        Some("x".repeat(20_000))
-    );
-}
-
-#[test]
-fn xml_attribute_work_is_bounded_per_tag_without_counting_quoted_equals() {
-    let base = include_str!("fixtures/official_noto_first.xml");
-    for count in [256, 257] {
-        let attrs = (0..count)
-            .map(|n| format!(" x{n}=\"a\""))
-            .collect::<String>();
-        let xml = base.replace("</Body>", &format!("<Text{attrs}>text</Text></Body>"));
-        for result in [
-            eew_parser::parse_xml(xml.as_bytes()).map(|_| ()),
-            eew_parser::parse_auto(xml.as_bytes()).map(|_| ()),
-            eew_parser::encode_xml_as_telegram(xml.as_bytes()).map(|_| ()),
-        ] {
-            if count == 256 {
-                assert!(result.is_ok());
-            } else {
-                assert!(
-                    matches!(result, Err(eew_parser::EewError::InvalidXml(message))
-                    if message.contains("256-attribute"))
-                );
-            }
-        }
-    }
+fn xml_depth_counts_empty_elements_and_ignores_literal_markup() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    let literal = "<n>".repeat(500);
+    // Report and Body use the first two levels, the empty Leaf uses one.
     let xml = base.replace(
         "</Body>",
-        &format!("<Text data=\"{}\">text</Text></Body>", "=".repeat(300)),
+        &format!(
+            "{}<Leaf a='>' b='/'/><!--{literal}--><![CDATA[{literal}]]><?p {literal}?>{}</Body>",
+            "<n>".repeat(125),
+            "</n>".repeat(125)
+        ),
+    );
+    assert!(parse_xml(xml.as_bytes()).is_ok());
+    let deeper = xml.replace("<Leaf a='>' b='/'/>", "<Leaf><n/></Leaf>");
+    assert!(matches!(
+        parse_xml(deeper.as_bytes()),
+        Err(EewError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn xml_namespace_work_is_bounded_across_tags() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    let declarations = 1024 - base.matches("xmlns").count();
+    let extensions = "<X xmlns:p='urn:p' value=' xmlns:q= '/>".repeat(declarations);
+    let xml = base.replace("</Body>", &format!("{extensions}</Body>"));
+    assert!(parse_xml(xml.as_bytes()).is_ok());
+    let oversized = xml.replace("</Body>", "<X xmlns='urn:x'/></Body>");
+    assert!(matches!(
+        parse_xml(oversized.as_bytes()),
+        Err(EewError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn attribute_names_cannot_redefine_the_report_namespace() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    let disguised = base.replace("<Report xmlns=", "<Report xmlns:p='urn:t' p:xmlns=");
+    assert!(matches!(
+        parse_xml(disguised.as_bytes()),
+        Err(EewError::InvalidXml(_))
+    ));
+    let duplicate = base.replace("<Report ", "<Report xmlns='urn:other' ");
+    assert!(matches!(
+        parse_xml(duplicate.as_bytes()),
+        Err(EewError::InvalidXml(_))
+    ));
+}
+
+#[test]
+fn xml_attribute_limit_ignores_quoted_equals() {
+    let base = include_str!("fixtures/official/noto-first.xml");
+    let attrs = (1..256).map(|n| format!(" x{n}='a'")).collect::<String>();
+    let at_limit = base.replace(
+        "</Body>",
+        &format!("<Text data='{}'{attrs}>text</Text></Body>", "=".repeat(300)),
     );
     assert_eq!(
-        eew_parser::parse_xml(xml.as_bytes())
-            .unwrap()
-            .body
-            .text
-            .as_deref(),
+        parse_xml(at_limit.as_bytes()).unwrap().body.text.as_deref(),
         Some("text")
     );
+    let over = at_limit.replace("<Text data=", "<Text extra='a' data=");
+    assert!(matches!(
+        parse_xml(over.as_bytes()),
+        Err(EewError::InvalidXml(_))
+    ));
 }

@@ -58,11 +58,9 @@ pub fn read_stdin(requested: InputFormat) -> Result<RawInput, AppError> {
 /// Up to one read-buffer of bytes after `=` can be consumed from `reader` and
 /// discarded; this function reads a single message, not a reusable framed stream.
 pub fn read_stream<R: Read>(mut reader: R, requested: InputFormat) -> Result<RawInput, AppError> {
-    let mut bytes = Vec::new();
     let mut chunk = [0_u8; 8192];
-    let mut detected = None;
-    let mut detection_position = 0;
-
+    let mut bytes = Vec::with_capacity(chunk.len());
+    let mut xml = false;
     loop {
         let count = match reader.read(&mut chunk) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -71,40 +69,31 @@ pub fn read_stream<R: Read>(mut reader: R, requested: InputFormat) -> Result<Raw
         if count == 0 {
             break;
         }
-        let previous_length = bytes.len();
-        bytes.extend_from_slice(&chunk[..count]);
+        let remaining = MAX_INPUT_BYTES - bytes.len();
+        let start = bytes.len();
+        bytes.extend_from_slice(&chunk[..count.min(remaining)]);
 
-        if detected.is_none() {
-            detected = detect_bytes(&bytes, &mut detection_position);
+        // Only the first '=' needs a format decision. The prefix up through
+        // that ASCII byte cannot end halfway through a valid UTF-8 character.
+        if !xml && let Some(end) = bytes[start..].iter().position(|&b| b == b'=') {
+            let prefix = std::str::from_utf8(&bytes[..=start + end])?;
+            if detect(prefix) == Some(InputFormat::Telegram) {
+                bytes.truncate(start + end + 1);
+                break;
+            }
+            ensure_format(InputFormat::Xml, requested)?;
+            xml = true;
         }
-
-        let effective = match requested {
-            InputFormat::Auto => detected,
-            explicit => Some(explicit),
-        };
-        let end = (effective == Some(InputFormat::Telegram))
-            .then(|| {
-                bytes[previous_length..]
-                    .iter()
-                    .position(|byte| *byte == b'=')
-            })
-            .flatten();
-        if let Some(end) = end {
-            bytes.truncate(previous_length + end + 1);
-        }
-        // Trailing bytes read in the same chunk are outside the logical
-        // Telegram and must not make acceptance depend on read chunk sizes.
-        if bytes.len() > MAX_INPUT_BYTES {
+        if count > remaining {
             return Err(AppError::InputTooLarge {
                 limit: MAX_INPUT_BYTES,
             });
         }
-        if end.is_some() {
-            break;
-        }
     }
-
-    classify(std::str::from_utf8(&bytes)?.to_owned(), requested)
+    classify(
+        String::from_utf8(bytes).map_err(|e| e.utf8_error())?,
+        requested,
+    )
 }
 
 pub fn classify(content: String, requested: InputFormat) -> Result<RawInput, AppError> {
@@ -113,63 +102,34 @@ pub fn classify(content: String, requested: InputFormat) -> Result<RawInput, App
             limit: MAX_INPUT_BYTES,
         });
     }
-    let actual = detect(&content).ok_or(AppError::EmptyInput)?;
+    let format = detect(&content).ok_or(AppError::EmptyInput)?;
+    ensure_format(format, requested)?;
+    Ok(RawInput { content, format })
+}
+
+pub(crate) fn ensure_format(actual: InputFormat, requested: InputFormat) -> Result<(), AppError> {
     if requested != InputFormat::Auto && requested != actual {
         return Err(AppError::InputFormatConflict {
             expected: requested.as_str(),
             actual: actual.as_str(),
         });
     }
+    Ok(())
+}
 
-    Ok(RawInput {
-        content,
-        format: actual,
-    })
+pub(crate) fn message_start(content: &str) -> &str {
+    content.trim_prefix('\u{feff}').trim_start()
 }
 
 pub fn detect(content: &str) -> Option<InputFormat> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let first = content.trim_start().chars().next()?;
-    Some(if first == '<' {
-        InputFormat::Xml
-    } else {
-        InputFormat::Telegram
+    Some(match message_start(content).as_bytes().first()? {
+        b'<' => InputFormat::Xml,
+        _ => InputFormat::Telegram,
     })
 }
 
-// Examine only the undecided UTF-8 prefix. A split multibyte character or BOM
-// is retried when complete, without repeatedly scanning all prior whitespace.
-fn detect_bytes(bytes: &[u8], position: &mut usize) -> Option<InputFormat> {
-    if *position == 0 {
-        const BOM: &[u8] = b"\xef\xbb\xbf";
-        if bytes.len() < BOM.len() && BOM.starts_with(bytes) {
-            return None;
-        }
-        if bytes.starts_with(BOM) {
-            *position = BOM.len();
-        }
-    }
-    let suffix = &bytes[*position..];
-    let valid = match std::str::from_utf8(suffix) {
-        Ok(s) => s,
-        Err(e) => std::str::from_utf8(&suffix[..e.valid_up_to()]).expect("validated UTF-8 prefix"),
-    };
-    for c in valid.chars() {
-        if !c.is_whitespace() {
-            return Some(if c == '<' {
-                InputFormat::Xml
-            } else {
-                InputFormat::Telegram
-            });
-        }
-        *position += c.len_utf8();
-    }
-    None
-}
-
 pub fn telegram_through_terminator(content: &str) -> Result<&str, AppError> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let content = content.trim_start_matches(char::is_whitespace);
+    let content = message_start(content);
     let end = content
         .find('=')
         .ok_or_else(|| AppError::InvalidTelegram("missing terminal '='".to_string()))?;
@@ -177,55 +137,64 @@ pub fn telegram_through_terminator(content: &str) -> Result<&str, AppError> {
 }
 
 pub fn telegram_for_json(content: &str) -> String {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut output = String::with_capacity(content.len());
+    for line in content.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(line);
+    }
+    output
 }
 
-// Bound document complexity before constructing either XML DOM. The depth
-// limit also keeps a stable resource contract across parser implementations.
-// This is only a lexical resource guard. roxmltree still validates XML syntax.
-pub(crate) fn check_xml_depth(mut xml: &str) -> Result<(), AppError> {
+// Bound resource use before constructing the DOM. roxmltree validates XML syntax.
+pub(crate) fn check_xml_limits(mut xml: &str) -> Result<(), AppError> {
     const MAX_DEPTH: usize = 128;
     const MAX_ALLOCATION_MARKERS: usize = 250_000;
     const MAX_ATTRIBUTES_PER_TAG: usize = 256;
+    const MAX_NAMESPACES: usize = 1024;
     let invalid = |message: &str| AppError::InvalidXml(message.to_owned());
-    // roxmltree reserves node/attribute storage from every '<' and '=' byte,
-    // including those inside plain text, comments and CDATA, before checking
-    // nodes_limit. Bound that allocation estimate as well as actual DOM nodes.
-    if xml
-        .bytes()
-        .filter(|b| matches!(b, b'<' | b'='))
-        .take(MAX_ALLOCATION_MARKERS + 1)
-        .count()
-        > MAX_ALLOCATION_MARKERS
+    // The DOM estimates capacity from '<' and '=' even in text and comments.
+    // Its byte-based cap still allows millions of attribute slots at 16 MiB.
+    if xml.len() > MAX_ALLOCATION_MARKERS
+        && xml
+            .bytes()
+            .filter(|b| matches!(b, b'<' | b'='))
+            .nth(MAX_ALLOCATION_MARKERS)
+            .is_some()
     {
         return Err(invalid(
             "XML allocation markers exceed the 250000-marker limit",
         ));
     }
+    let mut namespaces = 0;
     let mut depth = 0_usize;
     'markup: while let Some(start) = xml.find('<') {
         xml = &xml[start..];
+        // End tags cannot contain attributes. The XML parser checks the name
+        // and nesting, so the resource pass only needs the terminator.
+        if xml.starts_with("</") {
+            (_, xml) = xml
+                .split_once('>')
+                .ok_or_else(|| invalid("unterminated XML end tag"))?;
+            depth = depth.saturating_sub(1);
+            continue;
+        }
         for (prefix, end) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
             if let Some(content) = xml.strip_prefix(prefix) {
-                let end_pos = content.find(end).ok_or_else(|| {
+                (_, xml) = content.split_once(end).ok_or_else(|| {
                     invalid("unterminated XML comment, CDATA or processing instruction")
                 })?;
-                xml = &content[end_pos + end.len()..];
                 continue 'markup;
             }
         }
         if xml.starts_with("<!") {
             return Err(invalid("DTD and markup declarations are not supported"));
         }
-        let closing = xml.starts_with("</");
         let mut quote = None;
         let mut end = None;
-        let mut attributes = 0_usize;
+        let mut attributes = 0;
+        let mut attribute_start = 1;
         for (index, byte) in xml.bytes().enumerate().skip(1) {
             match (quote, byte) {
                 (Some(q), b) if q == b => quote = None,
@@ -238,6 +207,25 @@ pub(crate) fn check_xml_depth(mut xml: &str) -> Result<(), AppError> {
                     if attributes > MAX_ATTRIBUTES_PER_TAG {
                         return Err(invalid("XML tag exceeds the 256-attribute limit"));
                     }
+
+                    let name = xml[attribute_start..index]
+                        .split_ascii_whitespace()
+                        .next_back();
+                    attribute_start = index + 1;
+                    let Some(name) = name else { continue };
+                    if name.ends_with(":xmlns") {
+                        // roxmltree treats p:xmlns as a default namespace.
+                        return Err(invalid("ambiguous prefixed xmlns attribute"));
+                    }
+                    // Tags with new declarations also copy inherited bindings.
+                    if name == "xmlns" || name.starts_with("xmlns:") {
+                        namespaces += 1;
+                        if namespaces > MAX_NAMESPACES {
+                            return Err(invalid(
+                                "XML exceeds the 1024-namespace declaration limit",
+                            ));
+                        }
+                    }
                 }
                 (None, b'>') => {
                     end = Some(index);
@@ -248,146 +236,13 @@ pub(crate) fn check_xml_depth(mut xml: &str) -> Result<(), AppError> {
             }
         }
         let end = end.ok_or_else(|| invalid("unterminated XML tag"))?;
-        if closing {
-            depth = depth.saturating_sub(1);
-        } else {
-            if depth >= MAX_DEPTH {
-                return Err(invalid("XML element nesting exceeds the 128-level limit"));
-            }
-            if xml.as_bytes()[end - 1] != b'/' {
-                depth += 1;
-            }
+        if depth >= MAX_DEPTH {
+            return Err(invalid("XML element nesting exceeds the 128-level limit"));
+        }
+        if xml.as_bytes()[end - 1] != b'/' {
+            depth += 1;
         }
         xml = &xml[end + 1..];
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn detects_bom_xml() {
-        assert_eq!(detect("\u{feff}  \n<Report/>"), Some(InputFormat::Xml));
-        assert_eq!(detect("\u{feff}\u{3000}<Report/>"), Some(InputFormat::Xml));
-    }
-
-    #[test]
-    fn telegram_stream_stops_at_equals() {
-        let input = Cursor::new(b"35 03 00 020117093014 C11 9999=ignored");
-        let raw = read_stream(input, InputFormat::Auto).unwrap();
-        assert_eq!(raw.format, InputFormat::Telegram);
-        assert!(raw.content.ends_with('='));
-        assert!(!raw.content.contains("ignored"));
-    }
-
-    #[test]
-    fn xml_stream_does_not_stop_at_attribute_equals() {
-        let xml = br#"<?xml version="1.0"?><Report test="yes"></Report>"#;
-        let raw = read_stream(Cursor::new(xml), InputFormat::Auto).unwrap();
-        assert_eq!(raw.format, InputFormat::Xml);
-        assert!(raw.content.ends_with("</Report>"));
-
-        let unicode_whitespace = "\u{3000}<?xml version=\"1.0\"?><Report test=\"yes\"></Report>";
-        let raw = read_stream(Cursor::new(unicode_whitespace), InputFormat::Auto).unwrap();
-        assert_eq!(raw.format, InputFormat::Xml);
-        assert!(raw.content.ends_with("</Report>"));
-    }
-
-    #[test]
-    fn explicit_format_conflict_is_an_error() {
-        let error = classify("<Report/>".to_string(), InputFormat::Telegram).unwrap_err();
-        assert!(matches!(error, AppError::InputFormatConflict { .. }));
-    }
-
-    #[test]
-    fn reads_complete_xml_file() {
-        let path = format!(
-            "{}/tests/fixtures/official_100gal_first.xml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let raw = read_file(path, InputFormat::Auto).unwrap();
-        assert_eq!(raw.format, InputFormat::Xml);
-        assert!(raw.content.contains("<ForecastInt>"));
-        assert!(raw.content.trim_end().ends_with("</Report>"));
-    }
-
-    #[test]
-    fn empty_input_is_an_error() {
-        assert!(matches!(
-            classify("\u{feff} \n\t".to_string(), InputFormat::Auto),
-            Err(AppError::EmptyInput)
-        ));
-    }
-    #[test]
-    fn one_byte_chunks_preserve_split_bom_and_unicode_whitespace() {
-        struct OneByte(Cursor<Vec<u8>>);
-        impl Read for OneByte {
-            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-                let len = out.len().min(1);
-                self.0.read(&mut out[..len])
-            }
-        }
-        let payload = "\u{feff}\u{3000}  <Report a=\"x\"/>";
-        let result = read_stream(
-            OneByte(Cursor::new(payload.as_bytes().to_vec())),
-            InputFormat::Auto,
-        )
-        .unwrap();
-        assert_eq!(result.format, InputFormat::Xml);
-        assert_eq!(result.content, payload);
-    }
-    #[test]
-    fn unterminated_and_whitespace_streams_obey_the_memory_bound() {
-        let input = io::repeat(b' ').take(MAX_INPUT_BYTES as u64 + 1);
-        assert!(matches!(
-            read_stream(input, InputFormat::Auto),
-            Err(AppError::InputTooLarge { .. })
-        ));
-        let input = Cursor::new(
-            b"37 "
-                .iter()
-                .copied()
-                .chain(std::iter::repeat_n(b'0', 24_000))
-                .collect::<Vec<_>>(),
-        );
-        assert!(read_stream(input, InputFormat::Telegram).is_ok());
-        // read_stream classifies complete bytes; parse_telegram diagnoses the missing terminator.
-        let input = vec![b'0'; 24_000];
-        assert!(matches!(
-            crate::parse_telegram(&input),
-            Err(AppError::InvalidTelegram(_))
-        ));
-    }
-
-    #[test]
-    fn xml_depth_guard_counts_elements_and_skips_quoted_or_literal_markup() {
-        let at_limit = format!("{}<leaf/>{}", "<n>".repeat(127), "</n>".repeat(127));
-        assert!(check_xml_depth(&at_limit).is_ok());
-        assert!(roxmltree::Document::parse(&at_limit).is_ok());
-        let too_deep = format!("<n>{at_limit}</n>");
-        assert!(matches!(
-            check_xml_depth(&too_deep),
-            Err(AppError::InvalidXml(_))
-        ));
-        let literal = "<n>".repeat(5_000);
-        let xml = format!(
-            "<n a='>' b=\"/>\"><!--{literal}--><![CDATA[{literal}]]><?test {literal}?><leaf/></n>"
-        );
-        assert!(check_xml_depth(&xml).is_ok());
-        assert!(roxmltree::Document::parse(&xml).is_ok());
-        for malformed in [
-            "<n",
-            "<n a='",
-            "<n <n>",
-            "<!--",
-            "<![CDATA[",
-            "<?test",
-            "<!DOCTYPE n>",
-        ] {
-            assert!(check_xml_depth(malformed).is_err(), "{malformed}");
-        }
-    }
 }

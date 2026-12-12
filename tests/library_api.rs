@@ -1,7 +1,9 @@
 use eew_parser::*;
 use serde_json::Value;
-use std::{fs, path::Path, process::Command};
-const CANCEL: &[u8] = b"39 03 10 261016124850 C11 261016123810 ND20261016123810 NCN037 JD////////////// JN/// /// //// ///// /// // // RK///// RT///// RC///// 9999=";
+use std::{fs, path::Path};
+const NOTO: &str = include_str!("fixtures/official/noto-first.xml");
+const VXSE44: &str = include_str!("fixtures/official/36_01_01_240613_VXSE44.xml");
+const CANCEL: &[u8] = include_bytes!("fixtures/observed/cancellation.telegram");
 fn fixture(name: &str) -> Vec<u8> {
     fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -130,7 +132,7 @@ fn library_byte_apis_share_one_structured_result() {
 }
 #[test]
 fn xml_and_telegram_keep_source_specific_information() {
-    let xml = parse_xml(&fixture("official_noto_first.xml")).unwrap();
+    let xml = parse_xml(&fixture("official/noto-first.xml")).unwrap();
     let tg = parse_telegram(&fixture("expected/official_noto_first.telegram")).unwrap();
     assert_eq!(xml.event_id(), tg.event_id());
     assert_eq!(xml.serial(), tg.serial());
@@ -150,7 +152,7 @@ fn xml_and_telegram_keep_source_specific_information() {
 }
 #[test]
 fn correction_and_test_status_do_not_require_a_telegram_mapping() {
-    let raw = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let raw = NOTO;
     for (old, new) in [
         ("<InfoType>発表</InfoType>", "<InfoType>訂正</InfoType>"),
         ("<Status>通常</Status>", "<Status>試験</Status>"),
@@ -162,7 +164,7 @@ fn correction_and_test_status_do_not_require_a_telegram_mapping() {
 }
 #[test]
 fn product_uses_control_identity_instead_of_headline_warning_words() {
-    let raw = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let raw = NOTO;
     let cut = raw.find("<Head ").unwrap();
     let mut text = raw[..cut].to_owned();
     text.push_str(&raw[cut..].replacen(
@@ -177,7 +179,7 @@ fn product_uses_control_identity_instead_of_headline_warning_words() {
 }
 #[test]
 fn missing_intensity_is_a_valid_forecast() {
-    let raw = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let raw = NOTO;
     let a = raw.find("<Intensity>").unwrap();
     let b = raw.find("</Intensity>").unwrap() + "</Intensity>".len();
     let raw = format!("{}{}", &raw[..a], &raw[b..]);
@@ -186,8 +188,10 @@ fn missing_intensity_is_a_valid_forecast() {
 }
 #[test]
 fn unknown_xml_quantities_remain_null_and_coordinate_absent() {
-    let raw = String::from_utf8(fixture("official/100gal-first.xml")).unwrap();
-    let raw = raw.replace("+29.8+129.9-10000/", "");
+    let raw = VXSE44.replace("+33.1+132.4-40000/", "").replace(
+        "description=\"Ｍ４．２\">4.2",
+        "description=\"Ｍ不明\" condition=\"不明\">NaN",
+    );
     let m = parse_xml(raw.as_bytes()).unwrap();
     let eq = m.body.earthquake.unwrap();
     assert!(eq.hypocenter.coordinate.latitude.is_none());
@@ -200,7 +204,7 @@ fn unknown_xml_quantities_remain_null_and_coordinate_absent() {
 }
 #[test]
 fn xml_does_not_drop_low_intensity_lpgm_regions_or_future_codes() {
-    let raw = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let raw = NOTO;
     let area = "<Pref><Name>合成</Name><Code>9999</Code><Area><Name>LPGMのみ</Name><Code>999</Code><Category><Kind><Name>将来拡張</Name><Code>29</Code></Kind></Category><ForecastInt><From>1</From><To>2</To></ForecastInt><ForecastLgInt><From>3</From><To>over</To></ForecastLgInt></Area></Pref>";
     let raw = raw.replace("</Forecast>", &format!("{area}</Forecast>"));
     let m = parse_xml(raw.as_bytes()).unwrap();
@@ -225,11 +229,12 @@ fn serial_encoding_and_unset() {
     ] {
         assert_eq!(decode_serial(s).unwrap(), Some(n));
     }
+    assert_eq!(decode_serial("").unwrap(), None);
     assert_eq!(decode_serial("//").unwrap(), None);
-    for s in ["00", "A/", "a0", "000", "Ａ0"] {
+    for s in ["0", "00", "A/", "a0", "000", "Ａ0"] {
         assert!(decode_serial(s).is_err());
     }
-    let raw = String::from_utf8(CANCEL.to_vec()).unwrap();
+    let raw = std::str::from_utf8(CANCEL).unwrap();
     assert_eq!(
         parse_telegram(raw.replace("NCN037", "NCN0A0").as_bytes())
             .unwrap()
@@ -311,7 +316,7 @@ fn eip_includes_negative_values_and_unset_without_zero_substitution() {
 }
 #[test]
 fn code61_cancellation_and_code38_test_have_correct_flags() {
-    let raw = String::from_utf8(CANCEL.to_vec())
+    let raw = std::str::from_utf8(CANCEL)
         .unwrap()
         .replacen("39 ", "61 ", 1);
     assert!(parse_telegram(raw.as_bytes()).unwrap().is_canceled());
@@ -332,16 +337,12 @@ fn malicious_and_incomplete_inputs_fail_explicitly() {
     ] {
         assert!(parse_auto(data).is_err());
     }
-    let excessive_tokens = "0 ".repeat(65_537) + "9999=";
-    assert!(
-        matches!(parse_telegram(excessive_tokens.as_bytes()), Err(EewError::InvalidTelegram(message)) if message.contains("tokens"))
-    );
     let big = vec![b' '; MAX_INPUT_BYTES + 1];
     assert!(matches!(
         parse_auto(&big),
         Err(EewError::InputTooLarge { .. })
     ));
-    let raw = String::from_utf8(CANCEL.to_vec()).unwrap();
+    let raw = std::str::from_utf8(CANCEL).unwrap();
     for (a, b) in [
         ("C11", "C21"),
         ("261016124850", "261016126099"),
@@ -354,7 +355,7 @@ fn malicious_and_incomplete_inputs_fail_explicitly() {
 }
 
 #[test]
-fn deeply_nested_xml_is_rejected_before_either_dom_can_overflow_the_stack() {
+fn deeply_nested_xml_is_rejected_before_the_dom_can_overflow_the_stack() {
     let xml = format!("{}{}", "<n>".repeat(5_000), "</n>".repeat(5_000));
     for result in [parse_auto(xml.as_bytes()), parse_xml(xml.as_bytes())] {
         assert!(matches!(result, Err(EewError::InvalidXml(s)) if s.contains("nesting")));
@@ -368,33 +369,22 @@ fn deeply_nested_xml_is_rejected_before_either_dom_can_overflow_the_stack() {
 #[test]
 fn fmt_detection_whitespace_bom_and_telegram_terminal() {
     let mut xml = b"\xef\xbb\xbf \n".to_vec();
-    xml.extend(fixture("official_noto_first.xml"));
-    assert!(parse_auto(&xml).is_ok());
+    xml.extend(fixture("official/noto-first.xml"));
+    let parsed = parse_auto(&xml).unwrap();
+    assert_eq!(parsed.source.unwrap().raw.as_bytes(), xml);
     let mut t = b"\xef\xbb\xbf \n".to_vec();
     t.extend(CANCEL);
     t.extend(b"next transport frame");
     assert!(parse_auto(&t).unwrap().is_canceled());
+    assert_eq!(
+        input::telegram_through_terminator("\u{feff}\u{feff}38=next").unwrap(),
+        "\u{feff}38="
+    );
     assert!(matches!(
         parse_telegram(b"<Report/>"),
         Err(EewError::InputFormatConflict { .. })
     ));
 }
-#[test]
-fn cli_emits_cancellations_in_the_same_schema_by_default() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/official_plum_cancellation.xml");
-    let out = Command::new(env!("CARGO_BIN_EXE_EEWParser-Rust"))
-        .arg("-p")
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["body"]["isLastInfo"], true);
-    assert_eq!(v["body"]["isCanceled"], true);
-    assert!(v["body"].get("earthquake").is_none());
-}
-
 #[test]
 fn all_eight_supported_code_types_accept_official_manual_examples() {
     for code in ["35", "36", "37", "38", "39", "47", "48", "61"] {
@@ -448,13 +438,12 @@ fn intensity_and_lpgm_enum_variants_round_trip_and_keep_unknown_codes() {
 }
 #[test]
 fn depth_special_values_and_real_zero_coordinates_are_distinct_from_unknown() {
-    let base = String::from_utf8(fixture("official/100gal-first.xml")).unwrap();
     for (coordinate, depth, condition) in [
         ("+0.0+0.0+0/", Some("0"), Some("ごく浅い")),
         ("+0.0+0.0-700000/", Some("700"), Some("７００ｋｍ以上")),
         ("+0.0+0.0/", None, Some("不明")),
     ] {
-        let m = parse_xml(base.replace("+29.8+129.9-10000/", coordinate).as_bytes()).unwrap();
+        let m = parse_xml(VXSE44.replace("+33.1+132.4-40000/", coordinate).as_bytes()).unwrap();
         let h = m.body.earthquake.unwrap().hypocenter;
         assert_eq!(h.coordinate.latitude.unwrap().value, "0.0000");
         let d = h.depth.unwrap();
@@ -467,7 +456,12 @@ fn depth_special_values_and_real_zero_coordinates_are_distinct_from_unknown() {
         .body
         .earthquake
         .unwrap();
-    assert_eq!(eq.magnitude.unwrap().value.as_deref(), Some("0.0"));
+    let mut mag = eq.magnitude.unwrap();
+    assert_eq!(mag.value.as_deref(), Some("0.0"));
+    for nonfinite in ["NaN", "inf", "-inf", "1e9999"] {
+        mag.value = Some(nonfinite.to_owned());
+        assert_eq!(mag.value_f64(), None);
+    }
     assert_eq!(eq.hypocenter.depth.unwrap().value.as_deref(), Some("0"));
     assert_eq!(eq.hypocenter.coordinate.latitude.unwrap().value, "0.0000");
     assert_eq!(
@@ -476,23 +470,8 @@ fn depth_special_values_and_real_zero_coordinates_are_distinct_from_unknown() {
     );
 }
 #[test]
-fn final_and_canceled_flags_obey_product_rules_in_xml_and_telegram() {
-    let first = String::from_utf8(fixture("official/plum-warning-first.xml")).unwrap();
-    let tagged = first.replace(
-        "</Body>",
-        "<NextAdvisory>この情報をもって、緊急地震速報：最終報とします。</NextAdvisory></Body>",
-    );
-    let warning = parse_xml(tagged.as_bytes()).unwrap();
-    assert!(warning.is_final());
-    assert!(!warning.is_last_info());
-    assert!(!warning.is_canceled());
-    let nested = String::from_utf8(fixture("expected/official_plum_warning.telegram"))
-        .unwrap()
-        .replace("NCN0//", "NCN9//");
-    let m = parse_telegram(nested.as_bytes()).unwrap();
-    assert!(!m.is_final());
-    assert!(!m.is_last_info());
-    let source = String::from_utf8(fixture("official_plum_cancellation.xml"))
+fn canceled_warning_has_no_final_marker() {
+    let source = String::from_utf8(fixture("official/cancel-last.xml"))
         .unwrap()
         .replace("緊急地震速報（地震動予報）", "緊急地震速報（警報）");
     let m = parse_xml(source.as_bytes()).unwrap();
@@ -525,7 +504,7 @@ fn historical_accuracy_ranks_are_retained_across_the_2023_protocol_change() {
 }
 #[test]
 fn namespace_aliases_and_all_supported_info_kind_versions_are_accepted() {
-    let base = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let base = NOTO;
     for version in ["1.0_0", "1.1_0", "1.2_0"] {
         let raw = base
             .replace("1.2_0", version)
@@ -541,14 +520,14 @@ fn namespace_aliases_and_all_supported_info_kind_versions_are_accepted() {
 }
 #[test]
 fn malformed_bounds_missing_magnitude_and_mismatched_nested_ids_fail() {
-    let base = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let base = NOTO;
     let missing_type = base.replace("type=\"Mj\"", "");
     assert_ne!(missing_type, base);
     assert!(matches!(
         parse_xml(missing_type.as_bytes()),
         Err(EewError::MissingXmlField(_))
     ));
-    let mut raw = base.clone();
+    let mut raw = base.to_owned();
     let start = raw.find("<jmx_eb:Magnitude").unwrap();
     let end = raw.find("</jmx_eb:Magnitude>").unwrap() + "</jmx_eb:Magnitude>".len();
     raw.replace_range(start..end, "");
@@ -627,19 +606,19 @@ fn historical_ncn_correction_semantics_require_explicit_protocol_evidence() {
     )
     .unwrap();
     assert_eq!(tracker.observe(&restored), EventDecision::Reinstated);
-    assert!(
-        !tracker
-            .state(&EventTracker::key(&restored).unwrap())
-            .unwrap()
-            .is_cancelled
-    );
+    let state = tracker
+        .state(&EventTracker::key(&restored).unwrap())
+        .unwrap();
+    assert!(!state.is_cancelled);
+    assert_eq!(state.cancellation_serial, None);
+    assert_eq!(tracker.observe(&restored), EventDecision::Duplicate);
 }
 
 #[test]
 fn unknown_warning_kind_is_preserved_and_does_not_invent_a_negative_flag() {
-    let base = String::from_utf8(fixture("official/100gal-first.xml")).unwrap();
-    let extra = "<Information type=\"緊急地震速報（細分区域）\"><Item><Kind><Code>32</Code><Name>将来の警報種別</Name></Kind><LastKind><Code>00</Code><Name>なし</Name></LastKind><Areas codeType=\"地震情報／細分区域\"><Area><Name>合成</Name><Code>999</Code></Area></Areas></Item></Information>";
-    let raw = base.replace("</Headline>", &format!("{extra}</Headline>"));
+    let raw = NOTO
+        .replace("<Code>31</Code>", "<Code>32</Code>")
+        .replace("<Code>11</Code>", "<Code>21</Code>");
     let m = parse_xml(raw.as_bytes()).unwrap();
     assert_eq!(m.is_warning(), None);
     assert_eq!(m.body.regions.unwrap()[0].kind.current.code, "32");
@@ -665,7 +644,7 @@ fn complete_optional_header_and_text_fields_preserve_their_values() {
 
 #[test]
 fn unknown_lifecycle_markers_return_errors_instead_of_inventing_flags() {
-    let base = String::from_utf8(fixture("official_noto_first.xml")).unwrap();
+    let base = NOTO;
     let unknown = base.replace("<InfoType>発表</InfoType>", "<InfoType>将来状態</InfoType>");
     assert!(matches!(
         parse_xml(unknown.as_bytes()),

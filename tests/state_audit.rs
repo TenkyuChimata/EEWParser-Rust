@@ -2,7 +2,7 @@
 use eew_parser::*;
 
 fn xml_message() -> EewInformation {
-    parse_xml(include_bytes!("fixtures/official_noto_first.xml")).unwrap()
+    parse_xml(include_bytes!("fixtures/official/noto-first.xml")).unwrap()
 }
 
 #[test]
@@ -126,21 +126,30 @@ fn a_lower_correction_serial_requires_evidence_of_a_newer_revision() {
     let mut first = xml_message();
     first.source = None;
     first.header.serial_no = Some("99".into());
-    first.header.press_date_time = None;
-    first.header.report_date_time = None;
+    let time = first.header.press_date_time.take();
     let mut correction = first.clone();
     correction.header.serial_no = Some("1".into());
     correction.header.info_type = Some(InfoType::Correction);
-    let mut tracker = EventTracker::new();
-    tracker.observe(&first);
-    assert_eq!(tracker.observe(&correction), EventDecision::OlderThanLatest);
-    assert_eq!(
-        tracker
-            .state(&EventTracker::key(&first).unwrap())
-            .unwrap()
-            .latest_serial,
-        Some(99)
-    );
+    correction.header.report_date_time = Some("2024-01-01T17:00:00+09:00".into());
+    for (before, after) in [
+        (None, None),
+        (time, None),
+        (None, Some("2024-01-01T07:11:00Z".into())),
+    ] {
+        first.header.press_date_time = before;
+        correction.header.press_date_time = after;
+        let mut tracker = EventTracker::new();
+        tracker.observe(&xml_message());
+        assert_eq!(tracker.observe(&first), EventDecision::Accepted);
+        assert_eq!(tracker.observe(&correction), EventDecision::OlderThanLatest);
+        assert_eq!(
+            tracker
+                .state(&EventTracker::key(&first).unwrap())
+                .unwrap()
+                .latest_serial,
+            Some(99)
+        );
+    }
 }
 
 #[test]
@@ -186,4 +195,82 @@ fn a_warning_cannot_be_reinstated_by_the_nested_forecasts_legacy_ncn7() {
             .unwrap()
             .is_cancelled
     );
+}
+
+#[test]
+fn xml_reissues_follow_control_instants_even_across_offsets_and_serial_resets() {
+    let mut report = xml_message();
+    let mut tracker = EventTracker::new();
+    for (time, serial, decision) in [
+        ("2024-01-01T07:10:16Z", "7", EventDecision::Accepted),
+        ("2024-01-01T16:10:16+09:00", "7", EventDecision::Duplicate),
+        ("2024-01-01T16:10:16+09:00", "8", EventDecision::Accepted),
+        ("2024-01-01T07:10:17Z", "8", EventDecision::Accepted),
+        ("2024-01-01T07:10:18Z", "1", EventDecision::Accepted),
+        (
+            "2024-01-01T16:10:17+09:00",
+            "9",
+            EventDecision::OlderThanLatest,
+        ),
+    ] {
+        report.header.serial_no = Some(serial.into());
+        report.header.press_date_time = Some(time.into());
+        assert_eq!(tracker.observe(&report), decision, "{time} #{serial}");
+    }
+}
+
+#[test]
+fn later_xml_control_time_does_not_turn_a_code_warning_into_a_reissue() {
+    let xml = parse_xml(include_bytes!("fixtures/official/plum-warning-first.xml")).unwrap();
+    let raw = include_str!("fixtures/expected/official_plum_warning.telegram")
+        .replace("230505215816", "230505215815");
+    for (serial, decision) in [
+        ("01", EventDecision::Duplicate),
+        ("02", EventDecision::OlderThanLatest),
+    ] {
+        let code =
+            parse_telegram(raw.replace("NCPN01", &format!("NCPN{serial}")).as_bytes()).unwrap();
+        let mut tracker = EventTracker::new();
+        assert_eq!(tracker.observe(&code), EventDecision::Accepted);
+        assert_eq!(tracker.observe(&xml), decision);
+    }
+}
+
+#[test]
+fn subnanosecond_revisions_do_not_collapse_or_allow_stale_cancellation() {
+    let mut report = xml_message();
+    let mut tracker = EventTracker::new();
+    report.header.press_date_time = Some("2024-01-01T07:10:16.1234567891Z".into());
+    assert_eq!(tracker.observe(&report), EventDecision::Accepted);
+    report.header.press_date_time = Some("2024-01-01T16:10:16.12345678910+09:00".into());
+    assert_eq!(tracker.observe(&report), EventDecision::Duplicate);
+    let mut cancel = report.clone();
+    cancel.header.info_type = Some(InfoType::Cancellation);
+    cancel.body.is_canceled = true;
+
+    report.header.press_date_time = Some("2024-01-01T16:10:16.1234567892+09:00".into());
+    assert_eq!(tracker.observe(&report), EventDecision::Accepted);
+    assert_eq!(tracker.observe(&cancel), EventDecision::OlderThanLatest);
+    let state = tracker.state(&EventTracker::key(&report).unwrap()).unwrap();
+    let time: time::OffsetDateTime = state.latest_message_time.unwrap();
+    assert_eq!(time.offset().whole_seconds(), 9 * 3600);
+    assert_eq!(time.nanosecond(), 123_456_789);
+}
+
+#[test]
+fn invalid_json_timestamps_cannot_create_a_series_or_bypass_cancellation_order() {
+    let report = xml_message();
+    let mut json = serde_json::to_value(&report).unwrap();
+    json["pressDateTime"] = "2024-02-30T00:00:00Z".into();
+    json["body"]["isCanceled"] = true.into();
+    json["infoType"] = "取消".into();
+    let cancel: EewInformation = serde_json::from_value(json).unwrap();
+    assert!(cancel.is_canceled());
+    let mut tracker = EventTracker::new();
+    assert_eq!(tracker.observe(&cancel), EventDecision::InvalidTimestamp);
+    assert!(tracker.is_empty());
+
+    assert_eq!(tracker.observe(&report), EventDecision::Accepted);
+    assert_eq!(tracker.observe(&cancel), EventDecision::InvalidTimestamp);
+    assert_eq!(tracker.observe(&report), EventDecision::Duplicate);
 }

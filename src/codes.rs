@@ -1,4 +1,5 @@
 // Based on JMA jmaxml_20261104_Code.zip, 地震火山関連コード表.xlsx.
+// All six tables also match the 2026-12-10 workbook (sheets 21, 22, 24, 25, 41 and 42).
 // Code/name enrichment only. XML-provided names are always authoritative.
 // Explicitly marked retired station aliases are retained for historical data;
 // a name lookup does not imply the station is currently used by PLUM.

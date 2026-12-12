@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use chrono::{NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
+use time::{Date, Month, Time};
 
 use crate::error::AppError;
-use crate::model::TelegramCodes;
+use crate::model::{IntensityValue, NcnConvention, TelegramCodes};
 
-// Telegram main struct
+/// Legacy display fields. Use `parse_telegram` for the shared EEW model.
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Telegram {
@@ -48,7 +48,7 @@ pub struct Telegram {
     pub text: Option<String>,
 }
 
-// Ebi in Telegram 予想震度と到達時
+/// Legacy display of a forecast region and its arrival information.
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Ebi {
@@ -58,63 +58,6 @@ pub struct Ebi {
     pub Time: String,
     pub Type: String,
     pub Arrive: String,
-}
-
-// ========== Public API ==========
-
-pub fn decoder(s: &str, logical_telegram: String) -> Result<Telegram, AppError> {
-    let from = reader(s)?;
-    let mut to = Telegram {
-        CodeType: code_type(&from.CodeType).to_string(),
-        Section: section(&from.Section).to_string(),
-        MsgType: msg_type(&from.MsgType).to_string(),
-        WarnTime: format!("20{}", from.WarnTime),
-        CommandCode: from.CommandCode.clone(),
-        EqTime: if from.EqTime.is_empty() {
-            String::new()
-        } else {
-            format!("20{}", from.EqTime)
-        },
-        EqID: from.EqID.clone(),
-        WarnType: warn_type(&from.WarnType).to_string(),
-        WarnCode: warn_code(&from.WarnCode).to_string(),
-        WarnNum: from.WarnNum.clone(),
-        Shinou: shinou_code(&from.Shinou).to_string(),
-        ShinouLat: from.ShinouLat,
-        ShinouLng: from.ShinouLng,
-        ShinouDpth: from.ShinouDpth,
-        Magnitude: from.Magnitude,
-        Shindo: shindo(&from.Shindo).to_string(),
-        Rk1: rk1(&from.Rk1).to_string(),
-        Rk2: rk2(&from.Rk2).to_string(),
-        Rk3: rk3(&from.Rk3, &from.WarnTime).to_string(),
-        Rt1: rt1(&from.Rt1).to_string(),
-        Rt2: rt2(&from.Rt2).to_string(),
-        Rt3: rt3(&from.Rt3).to_string(),
-        Rc1: rc1(&from.Rc1).to_string(),
-        Rc2: rc2(&from.Rc2).to_string(),
-        Rk4: from.Rk4.clone(),
-        Rk5: from.Rk5.clone(),
-        raw_codes: from.raw_codes.clone(),
-        reduced_epicenter: from.reduced_epicenter.clone(),
-        eip: from.eip.clone(),
-        text: from.text.clone(),
-        Telegram: logical_telegram,
-        ..Telegram::default()
-    };
-
-    for e in &from.Ebis {
-        to.Ebis.push(Ebi {
-            Chiiki: chiiki_code(&e.Chiiki).to_string(),
-            Shindo1: shindo(&e.Shindo1).to_string(),
-            Shindo2: shindo(&e.Shindo2).to_string(),
-            Time: e.Time.clone(),
-            Type: ebiy1(&e.Type).to_string(),
-            Arrive: ebiy2(&e.Arrive).to_string(),
-        });
-    }
-
-    Ok(to)
 }
 
 impl Telegram {
@@ -136,453 +79,577 @@ impl Telegram {
     }
 
     pub fn is_final(&self) -> bool {
-        !matches!(self.raw_codes.code_type.as_str(), "47" | "48" | "38")
-            && self
-                .raw_codes
-                .ncn
-                .as_deref()
-                .is_some_and(|n| n.starts_with(['8', '9']))
+        is_final(&self.raw_codes)
     }
 }
 
-pub fn reader(s: &str) -> Result<Telegram, AppError> {
-    const MAX_TOKENS: usize = 65_536;
-    let tokens: Vec<&str> = s.split_whitespace().take(MAX_TOKENS + 1).collect();
-    if tokens.len() > MAX_TOKENS {
-        return Err(invalid("Telegram exceeds 65536 tokens"));
-    }
-    if tokens.len() < 6 {
-        return Err(invalid("Telegram is too short"));
+pub(crate) fn is_final(codes: &TelegramCodes) -> bool {
+    !matches!(codes.code_type.as_str(), "47" | "48" | "38")
+        && codes
+            .ncn
+            .as_deref()
+            .is_some_and(|n| n.starts_with(['8', '9']))
+}
+
+// Parse the wire format once. Only the explicit legacy decoder constructs
+// localized Telegram/Ebi values. The semantic decoder consumes these fields
+// directly, retaining raw codes alongside their interpretation.
+#[derive(Default)]
+pub(crate) struct Message<'a> {
+    pub codes: TelegramCodes,
+    pub sent_at: &'a str,
+    pub event_id: Option<&'a str>,
+    pub serial: Option<u32>,
+    pub reduced: Option<&'a str>,
+    pub location: Location,
+    pub forecast: Option<Forecast<'a>>,
+    pub text: Option<&'a str>,
+}
+
+#[derive(Default, PartialEq)]
+pub(crate) struct Location {
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub depth: Option<i64>,
+}
+
+pub(crate) struct Forecast<'a> {
+    pub epicenter: &'a str,
+    pub magnitude: Option<f64>,
+    pub assumed: bool,
+    pub maximum: Option<IntensityValue>,
+    pub rk: &'a str,
+    pub rt: &'a str,
+    pub rc: &'a str,
+    pub areas: Vec<Area<'a>>,
+}
+
+pub(crate) struct Area<'a> {
+    pub code: &'a str,
+    pub upper: IntensityValue,
+    pub lower: Option<IntensityValue>,
+    pub time: &'a str,
+    pub flags: &'a str,
+}
+
+// The text after 9999 is not a list of code fields. Leave it untouched and
+// bound work on large EIP blocks without allocating a vector of all tokens.
+struct Fields<'a> {
+    rest: &'a str,
+    count: usize,
+}
+
+impl<'a> Fields<'a> {
+    fn peek(&self) -> Option<&'a str> {
+        self.rest.split_whitespace().next()
     }
 
-    let mut msg = Telegram::default();
-    let mut index = 0;
-
-    msg.CodeType = take(&tokens, &mut index, "code type")?.to_string();
-    if !matches!(
-        msg.CodeType.as_str(),
-        "35" | "36" | "37" | "38" | "39" | "47" | "48" | "61"
-    ) {
-        return Err(invalid(format!("unsupported code type {:?}", msg.CodeType)));
-    }
-    msg.Section = fixed(take(&tokens, &mut index, "section")?, 2, "section")?.to_string();
-    validate_digits(&msg.Section, "section")?;
-    msg.MsgType = fixed(
-        take(&tokens, &mut index, "message type")?,
-        2,
-        "message type",
-    )?
-    .to_string();
-    msg.WarnTime = fixed(
-        take(&tokens, &mut index, "warning time")?,
-        12,
-        "warning time",
-    )?
-    .to_string();
-    validate_datetime(&msg.WarnTime)?;
-    let command = fixed(
-        take(&tokens, &mut index, "command code")?,
-        3,
-        "command code",
-    )?;
-    msg.CommandCode = command
-        .strip_prefix('C')
-        .ok_or_else(|| invalid("command code must start with C"))?
-        .to_string();
-
-    if !matches!(
-        msg.MsgType.as_str(),
-        "00" | "01" | "10" | "11" | "20" | "30"
-    ) {
-        return Err(invalid("unsupported message type"));
-    }
-    if msg.CommandCode != "11" {
-        return Err(invalid(
-            "fragmented Telegram requires reassembly before decoding (expected C11)",
-        ));
-    }
-    msg.raw_codes.code_type.clone_from(&msg.CodeType);
-    msg.raw_codes.section.clone_from(&msg.Section);
-    msg.raw_codes.message_type.clone_from(&msg.MsgType);
-    msg.raw_codes.command.clone_from(&msg.CommandCode);
-    match msg.CodeType.as_str() {
-        "35" | "36" | "37" | "39" | "61" => {
-            parse_forecast(&tokens, &mut index, &mut msg)?;
+    fn take(&mut self, field: &str) -> Result<&'a str, AppError> {
+        if self.count == 65_536 {
+            return Err(invalid("Telegram exceeds 65536 code tokens"));
         }
-        "47" => parse_warning(&tokens, &mut index, &mut msg, true)?,
-        "48" => parse_warning(&tokens, &mut index, &mut msg, false)?,
-        "38" => {}
-        _ => unreachable!(),
+        if self.rest.is_empty() {
+            return Err(invalid(format!("missing {field}")));
+        }
+        self.count += 1;
+        let (token, rest) = self
+            .rest
+            .split_once(char::is_whitespace)
+            .unwrap_or((self.rest, ""));
+        self.rest = rest.trim_start();
+        Ok(token)
     }
 
-    let end = take(&tokens, &mut index, "Telegram terminator")?;
-    if end == "9999" && s.trim_end().ends_with('=') {
-        // 9999 ends the code block; the Telegram's final '=' may follow
-        // whitespace or an optional human-readable text block.
-        let offset = end.as_ptr() as usize - s.as_ptr() as usize + end.len();
-        let text = s[offset..]
+    fn expect(&mut self, marker: &str) -> Result<(), AppError> {
+        if self.take(marker)? != marker {
+            return Err(invalid(format!("expected {marker}")));
+        }
+        Ok(())
+    }
+
+    fn fixed(&mut self, field: &str, width: usize) -> Result<&'a str, AppError> {
+        let token = self.take(field)?;
+        if token.len() != width || !token.is_ascii() {
+            return Err(invalid(format!(
+                "{field} must be exactly {width} ASCII bytes"
+            )));
+        }
+        Ok(token)
+    }
+
+    fn prefixed(&mut self, prefix: &str, width: usize) -> Result<&'a str, AppError> {
+        self.fixed(prefix, prefix.len() + width)?
+            .strip_prefix(prefix)
+            .ok_or_else(|| invalid(format!("expected {prefix}")))
+    }
+
+    fn flags(&mut self, prefix: &str) -> Result<&'a str, AppError> {
+        let flags = self.prefixed(prefix, 5)?;
+        validate_digits_or_slashes(flags, prefix)?;
+        Ok(flags)
+    }
+
+    fn datetime(&mut self, name: &str) -> Result<&'a str, AppError> {
+        let raw = self.fixed(name, 12)?;
+        validate_digits(raw, name)?;
+        // Keep the original JST digits for both projections. The two-digit
+        // year belongs to 2000..2099, with no moving century pivot.
+        let year = 2000 + i32::from(pair(&raw[..2]));
+        Month::try_from(pair(&raw[2..4]))
+            .and_then(|month| Date::from_calendar_date(year, month, pair(&raw[4..6])))
+            .map_err(|_| invalid(format!("invalid {name} date (YYMMDD)")))?;
+        check_hms(&raw[6..], name)?;
+        Ok(raw)
+    }
+
+    fn location(&mut self) -> Result<Location, AppError> {
+        let latitude = parse_coordinate(self.fixed("latitude", 4)?, 'N', 'S', 90.0)?;
+        let longitude = parse_coordinate(self.fixed("longitude", 5)?, 'E', 'W', 180.0)?;
+        let depth = numeric(self.fixed("depth", 3)?, "depth")?;
+        if depth.is_some_and(|km| km > 700) {
+            return Err(invalid("depth must be 0..700 km or ///"));
+        }
+        Ok(Location {
+            latitude,
+            longitude,
+            depth,
+        })
+    }
+
+    fn list(&mut self, marker: &str, width: usize, next: &str) -> Result<Vec<String>, AppError> {
+        self.expect(marker)?;
+        let mut values = Vec::new();
+        let mut seen = HashSet::new();
+        while self.peek() != Some(next) {
+            let token = self.fixed(marker, width)?;
+            validate_numeric_code(token, marker)?;
+            if !seen.insert(token) {
+                return Err(invalid(format!("duplicate {marker} area")));
+            }
+            values.push(token.to_owned());
+        }
+        if values.is_empty() {
+            return Err(invalid(format!("empty {marker} list")));
+        }
+        Ok(values)
+    }
+}
+
+pub(crate) fn reader(
+    raw: &str,
+    convention: Option<NcnConvention>,
+) -> Result<Message<'_>, AppError> {
+    let mut fields = Fields {
+        rest: raw
             .trim()
             .strip_suffix('=')
-            .unwrap_or_default()
-            .trim();
-        msg.text = (!text.is_empty()).then(|| text.to_owned());
-    } else if end != "9999=" || index != tokens.len() {
+            .ok_or_else(|| invalid("missing terminal '='"))?,
+        count: 0,
+    };
+    let code = fields.fixed("code type", 2)?;
+    if !matches!(code, "35" | "36" | "37" | "38" | "39" | "47" | "48" | "61") {
+        return Err(invalid(format!("unsupported code type {code:?}")));
+    }
+    let section = fields.fixed("section", 2)?;
+    validate_digits(section, "section")?;
+    let kind = fields.fixed("message type", 2)?;
+    match kind {
+        "00" | "01" if matches!(code, "39" | "48") => {
+            return Err(invalid("cancellation code with a publication message type"));
+        }
+        "10" | "11" if !matches!(code, "39" | "48" | "61") => {
+            return Err(invalid("cancellation requires code 39, 48 or 61"));
+        }
+        "00" | "01" | "10" | "11" | "20" | "30" => {}
+        _ => return Err(invalid("unsupported message type")),
+    }
+    let sent_at = fields.datetime("warning time")?;
+    if fields.take("command code")? != "C11" {
         return Err(invalid(
-            "expected 9999=, or 9999 followed by text and terminal =",
+            "expected C11 for a complete, unfragmented Telegram",
         ));
     }
 
+    let mut msg = Message {
+        sent_at,
+        codes: TelegramCodes {
+            code_type: code.to_owned(),
+            section: section.to_owned(),
+            message_type: kind.to_owned(),
+            command: "11".into(),
+            ncn_convention: convention.unwrap_or_default(),
+            ..TelegramCodes::default()
+        },
+        ..Message::default()
+    };
+
+    if code != "38" {
+        msg.codes.event_time = Some(fields.datetime("earthquake time")?.to_owned());
+        let id = fields.prefixed("ND", 14)?;
+        validate_digits(id, "ND")?;
+        msg.event_id = Some(id);
+        if matches!(code, "47" | "48") {
+            parse_warning(&mut fields, &mut msg, convention)?;
+            if code == "47" {
+                fields.expect("NCP")?;
+                if fields.prefixed("ND", 14)? != id {
+                    return Err(invalid(
+                        "outer warning and NCP have different ND identifiers",
+                    ));
+                }
+            }
+        }
+        if code != "48" {
+            msg.forecast = Some(parse_forecast(&mut fields, &mut msg, convention)?);
+        }
+    }
+
+    fields.expect("9999")?;
+    let text = fields.rest.trim_end();
+    msg.text = (!text.is_empty()).then_some(text);
     Ok(msg)
 }
 
-fn parse_forecast(tokens: &[&str], index: &mut usize, msg: &mut Telegram) -> Result<(), AppError> {
-    // NCP begins with ND, without repeating the earthquake time.
-    if msg.CodeType != "47" {
-        msg.EqTime = fixed(
-            take(tokens, index, "earthquake time")?,
-            12,
-            "earthquake time",
-        )?
-        .to_string();
-        validate_datetime(&msg.EqTime)?;
+fn serial(raw: &str, convention: Option<NcnConvention>) -> Result<Option<u32>, AppError> {
+    let number = decode_serial(raw)?;
+    if convention == Some(NcnConvention::Legacy2013) && number.is_some_and(|n| n > 99) {
+        return Err(invalid("2013 NCN convention supports serials 01..99 only"));
     }
-    let nd = prefixed(take(tokens, index, "ND")?, "ND", 14)?;
-    validate_digits(nd, "ND")?;
-    msg.EqID = nd.to_string();
+    Ok(number)
+}
 
-    let ncn = prefixed(take(tokens, index, "NCN")?, "NCN", 3)?;
-    msg.WarnType = "NCN".to_string();
-    msg.raw_codes.ncn = Some(ncn.to_owned());
-    if !matches!(&ncn[0..1], "0" | "6" | "7" | "8" | "9" | "/") {
-        return Err(invalid("invalid NCN status"));
+fn parse_forecast<'a>(
+    fields: &mut Fields<'a>,
+    msg: &mut Message<'a>,
+    convention: Option<NcnConvention>,
+) -> Result<Forecast<'a>, AppError> {
+    let codes = &mut msg.codes;
+    let code = codes.code_type.as_str();
+    let ncn = fields.prefixed("NCN", 3)?;
+    match &ncn[..1] {
+        "0" | "9" | "/" => {}
+        "6" | "7" | "8" if convention == Some(NcnConvention::Current) => {
+            return Err(invalid(
+                "NCN 6/7/8 require explicit NcnConvention::Legacy2013",
+            ));
+        }
+        "6" | "7" | "8" => {}
+        _ => return Err(invalid("invalid NCN status")),
     }
-    msg.WarnCode = ncn[0..1].to_string();
-    msg.WarnNum = ncn[1..3].to_string();
-    decode_serial(&msg.WarnNum)?;
+    let number = serial(&ncn[1..], convention)?;
+    if code != "47" {
+        msg.serial = number;
+    }
+    codes.ncn = Some(ncn.to_owned());
+    // Opaque JMA-internal identifiers, not another event ID or serial.
+    let jd = fields.prefixed("JD", 14)?;
+    let jn = fields.prefixed("JN", 3)?;
+    if !jd
+        .bytes()
+        .chain(jn.bytes())
+        .all(|b| b.is_ascii_alphanumeric() || b == b'/')
+    {
+        return Err(invalid("invalid JD or JN code"));
+    }
+    codes.jd = Some(jd.to_owned());
+    codes.jn = Some(jn.to_owned());
 
-    msg.raw_codes.jd = Some(prefixed(take(tokens, index, "JD")?, "JD", 14)?.to_owned());
-    msg.raw_codes.jn = Some(prefixed(take(tokens, index, "JN")?, "JN", 3)?.to_owned());
+    let epicenter = fields.fixed("epicenter code", 3)?;
+    validate_numeric_code(epicenter, "epicenter code")?;
+    let location = fields.location()?;
+    if code == "47" && msg.location != location {
+        return Err(invalid(
+            "outer warning and NCP have different coordinates or depths",
+        ));
+    }
+    msg.location = location;
+    let magnitude = numeric(fields.fixed("magnitude", 2)?, "magnitude")?.map(|n| n as f64 / 10.0);
+    let intensity = fields.fixed("maximum intensity", 2)?;
+    let maximum = intensity_value(intensity)?;
+    codes.maximum_intensity = Some(intensity.to_owned());
 
-    msg.Shinou = fixed(take(tokens, index, "epicenter code")?, 3, "epicenter code")?.to_string();
-    validate_numeric_code(&msg.Shinou, "epicenter code")?;
-    msg.ShinouLat = parse_coordinate(take(tokens, index, "latitude")?, 'N', 'S', 3)?;
-    msg.ShinouLng = parse_coordinate(take(tokens, index, "longitude")?, 'E', 'W', 4)?;
-    msg.ShinouDpth = parse_unknown_i64(take(tokens, index, "depth")?, 3, "depth")?;
-    msg.Magnitude = parse_unknown_decimal(take(tokens, index, "magnitude")?, 2, "magnitude")?;
-    msg.Shindo = fixed(
-        take(tokens, index, "maximum intensity")?,
-        2,
-        "maximum intensity",
-    )?
-    .to_string();
-    validate_intensity(&msg.Shindo)?;
+    let rk = fields.flags("RK")?;
+    let rt = fields.flags("RT")?;
+    let rc = fields.flags("RC")?;
+    codes.rk = Some(rk.to_owned());
+    codes.rt = Some(rt.to_owned());
+    codes.rc = Some(rc.to_owned());
 
-    let rk = prefixed(take(tokens, index, "RK")?, "RK", 5)?;
-    msg.raw_codes.rk = Some(rk.to_owned());
-    validate_digits_or_slashes(rk, "RK")?;
-    msg.Rk1 = rk[0..1].to_string();
-    msg.Rk2 = rk[1..2].to_string();
-    msg.Rk3 = rk[2..3].to_string();
-    msg.Rk4 = rk[3..4].to_string();
-    msg.Rk5 = rk[4..5].to_string();
-
-    let rt = prefixed(take(tokens, index, "RT")?, "RT", 5)?;
-    msg.raw_codes.rt = Some(rt.to_owned());
-    validate_digits_or_slashes(rt, "RT")?;
-    msg.Rt1 = rt[0..1].to_string();
-    msg.Rt2 = rt[1..2].to_string();
-    msg.Rt3 = rt[2..3].to_string();
-
-    let rc = prefixed(take(tokens, index, "RC")?, "RC", 5)?;
-    msg.raw_codes.rc = Some(rc.to_owned());
-    validate_digits_or_slashes(rc, "RC")?;
-    msg.Rc1 = rc[0..1].to_string();
-    msg.Rc2 = rc[1..2].to_string();
-
-    match tokens.get(*index).copied() {
+    let canceled = code == "39" || matches!(codes.message_type.as_str(), "10" | "11");
+    if canceled {
+        if epicenter != "///"
+            || msg.location != Location::default()
+            || magnitude.is_some()
+            || maximum.is_some()
+            || [rk, rt, rc] != ["/////"; 3]
+        {
+            return Err(invalid(
+                "canceled forecast must have unset earthquake and forecast fields",
+            ));
+        }
+    } else if epicenter == "///"
+        || msg.location.latitude.is_none()
+        || msg.location.longitude.is_none()
+    {
+        return Err(invalid(
+            "only cancellation permits an unset epicenter or coordinates",
+        ));
+    }
+    if code == "35" && (magnitude.is_some() || intensity != "5-") {
+        return Err(invalid(
+            "code 35 requires unknown magnitude and fixed maximum 5-",
+        ));
+    }
+    // The outer PRC method and the nested forecast's RT may independently
+    // signal a PLUM-only prediction. RT method 0..8 is undefined.
+    let method = codes.prc.as_deref().and_then(|p| p.as_bytes().last());
+    let assumed = &rt[2..3] == "9" || method == Some(&b'9');
+    if code == "47" && (&rt[1..2] == "0" || assumed && method == Some(&b'0')) {
+        return Err(invalid("nested RT contradicts the warning header"));
+    }
+    if assumed && (msg.location.depth != Some(10) || magnitude != Some(1.0) || !rt.starts_with('/'))
+    {
+        return Err(invalid(
+            "a PLUM assumed hypocenter requires depth 010, magnitude 10 and unset land/sea",
+        ));
+    }
+    let mut areas = Vec::new();
+    match fields.peek() {
         Some("EBI") => {
-            if !matches!(msg.CodeType.as_str(), "36" | "37" | "47") {
+            if !matches!(code, "36" | "37" | "47") || maximum.is_none() {
                 return Err(invalid(
-                    "EBI is only defined for forecast patterns 2/3 and NCP",
+                    "EBI requires a maximum intensity in pattern 2/3 or NCP",
                 ));
             }
-            *index += 1;
-            let mut areas = HashSet::new();
-            while !is_code_end(tokens.get(*index).copied()) {
-                let ebi = parse_ebi(tokens, index)?;
-                if !areas.insert(ebi.Chiiki.clone()) {
+            fields.expect("EBI")?;
+            let warned = (code == "47")
+                .then(|| codes.pbi.iter().map(String::as_str).collect::<HashSet<_>>());
+            // For depths beyond 150 km only PLUM predictions are defined.
+            let plum_only = assumed || msg.location.depth.is_some_and(|km| km > 150);
+            let mut seen = HashSet::new();
+            while fields.peek() != Some("9999") {
+                let area = parse_ebi(fields)?;
+                if !seen.insert(area.code) {
                     return Err(invalid("duplicate EBI area"));
                 }
-                msg.Ebis.push(ebi);
+                if let Some(warned) = &warned
+                    && area.flags.starts_with(['0', '1'])
+                    && area.flags.starts_with('1') != warned.contains(area.code)
+                {
+                    return Err(invalid("EBI warning flag contradicts PBI"));
+                }
+                if &rt[1..2] == "0" && area.flags.starts_with('1') {
+                    return Err(invalid("EBI warning contradicts the forecast-only RT flag"));
+                }
+                if plum_only && area.flags.ends_with(['0', '1']) {
+                    return Err(invalid("conventional arrival in PLUM-only prediction"));
+                }
+                areas.push(area);
             }
-            if msg.Ebis.is_empty() {
+            if areas.is_empty() {
                 return Err(invalid("empty EBI block must be omitted"));
             }
         }
         Some("EIP") => {
-            if msg.CodeType != "61" {
-                return Err(invalid(
-                    "EIP is only defined for real-time intensity Telegrams",
-                ));
+            if code != "61" || canceled {
+                return Err(invalid("EIP requires a real-time intensity publication"));
             }
-            *index += 1;
+            fields.expect("EIP")?;
             let mut stations = HashSet::new();
-            while !is_code_end(tokens.get(*index).copied()) {
-                let code = take(tokens, index, "EIP station code")?;
-                if !(7..=8).contains(&code.len())
-                    || !code.bytes().all(|b| b.is_ascii_alphanumeric())
+            while fields.peek() != Some("9999") {
+                let station = fields.take("EIP station code")?;
+                // The manual specifies seven bytes but its example contains 431201B0.
+                if !(7..=8).contains(&station.len())
+                    || !station.bytes().all(|b| b.is_ascii_alphanumeric())
                 {
-                    return Err(invalid(
-                        "EIP station code must be 7 ASCII alphanumeric bytes (8 in the official legacy example)",
-                    ));
+                    return Err(invalid("invalid EIP station code"));
                 }
-                if !stations.insert(code) {
+                if !stations.insert(station) {
                     return Err(invalid("duplicate EIP station"));
                 }
-                let value = prefixed(take(tokens, index, "EIP intensity")?, "P", 2)?;
-                msg.eip.push((code.to_owned(), value.to_owned()));
+                let value = fields.prefixed("P", 2)?;
+                if !valid_eip(value) {
+                    return Err(invalid("invalid EIP intensity or station annotation"));
+                }
+                codes.eip.push((station.to_owned(), value.to_owned()));
             }
-            if msg.eip.is_empty() {
+            if codes.eip.is_empty() {
                 return Err(invalid("empty EIP block must be omitted"));
             }
         }
         _ => {}
     }
-
-    Ok(())
-}
-
-fn parse_warning(
-    tokens: &[&str],
-    index: &mut usize,
-    msg: &mut Telegram,
-    has_forecast: bool,
-) -> Result<(), AppError> {
-    msg.EqTime = fixed(
-        take(tokens, index, "earthquake time")?,
-        12,
-        "earthquake time",
-    )?
-    .to_string();
-    validate_datetime(&msg.EqTime)?;
-    msg.EqID = prefixed(take(tokens, index, "ND")?, "ND", 14)?.to_string();
-    validate_digits(&msg.EqID, "ND")?;
-    let ncpn = prefixed(take(tokens, index, "NCPN")?, "NCPN", 2)?;
-    if decode_serial(ncpn)?.is_none() {
-        return Err(invalid("NCPN requires a warning serial"));
-    }
-    let warning_number = ncpn.to_string();
-    msg.raw_codes.ncpn = Some(ncpn.to_owned());
-    msg.WarnType = "NCPN".to_string();
-    msg.WarnNum.clone_from(&warning_number);
-
-    msg.reduced_epicenter = Some(
-        fixed(
-            take(tokens, index, "reduced epicenter code")?,
-            4,
-            "reduced epicenter code",
-        )?
-        .to_owned(),
-    );
-    validate_numeric_code(
-        msg.reduced_epicenter.as_deref().unwrap(),
-        "reduced epicenter code",
-    )?;
-    msg.ShinouLat = parse_coordinate(take(tokens, index, "latitude")?, 'N', 'S', 3)?;
-    msg.ShinouLng = parse_coordinate(take(tokens, index, "longitude")?, 'E', 'W', 4)?;
-    msg.ShinouDpth = parse_unknown_i64(take(tokens, index, "depth")?, 3, "depth")?;
-    msg.raw_codes.prc = Some(prefixed(take(tokens, index, "PRC")?, "PRC", 5)?.to_owned());
-    validate_digits_or_slashes(msg.raw_codes.prc.as_deref().unwrap(), "PRC")?;
-
-    for (marker, next) in [
-        ("CAI", "CPI"),
-        ("CPI", "CBI"),
-        ("CBI", "PAI"),
-        ("PAI", "PPI"),
-        ("PPI", "PBI"),
-    ] {
-        let values = consume_list(tokens, index, marker, next)?;
-        match marker {
-            "CAI" => msg.raw_codes.cai = values,
-            "CPI" => msg.raw_codes.cpi = values,
-            "CBI" => msg.raw_codes.cbi = values,
-            "PAI" => msg.raw_codes.pai = values,
-            "PPI" => msg.raw_codes.ppi = values,
-            _ => unreachable!(),
-        }
-    }
-    msg.raw_codes.pbi = consume_list(
-        tokens,
-        index,
-        "PBI",
-        if has_forecast { "NCP" } else { "9999=" },
-    )?;
-
-    if has_forecast {
-        if take(tokens, index, "NCP")? != "NCP" {
-            return Err(invalid("expected NCP before forecast block"));
-        }
-        let outer_id = msg.EqID.clone();
-        parse_forecast(tokens, index, msg)?;
-        if outer_id != msg.EqID {
-            return Err(invalid(
-                "outer warning and NCP have different ND identifiers",
-            ));
-        }
-        // Nested NCP fields populate the forecast detail, but the JSON report
-        // identity remains the top-level general warning and its NCPN serial.
-        if msg.raw_codes.ncpn.is_none() {
-            return Err(invalid("missing warning serial"));
-        }
-        msg.WarnType = "NCPN".to_string();
-        msg.WarnNum = warning_number;
-    }
-
-    Ok(())
-}
-
-fn consume_list(
-    tokens: &[&str],
-    index: &mut usize,
-    marker: &str,
-    next: &str,
-) -> Result<Vec<String>, AppError> {
-    if take(tokens, index, marker)? != marker {
-        return Err(invalid(format!("expected {marker}")));
-    }
-    let start = *index;
-    while tokens.get(*index).copied() != Some(next)
-        && !(next == "9999=" && is_code_end(tokens.get(*index).copied()))
-    {
-        if *index >= tokens.len() {
-            return Err(invalid(format!("unterminated {marker} list")));
-        }
-        *index += 1;
-    }
-    if *index == start {
-        return Err(invalid(format!("empty {marker} list")));
-    }
-    let width = if matches!(marker, "CBI" | "PBI") {
-        3
-    } else {
-        4
-    };
-    tokens[start..*index]
-        .iter()
-        .map(|t| {
-            fixed(t, width, marker)?;
-            validate_numeric_code(t, marker)?;
-            Ok((*t).to_owned())
-        })
-        .collect()
-}
-
-fn parse_ebi(tokens: &[&str], index: &mut usize) -> Result<Ebi, AppError> {
-    let area = fixed(take(tokens, index, "EBI area")?, 3, "EBI area")?;
-    validate_numeric_code(area, "EBI area")?;
-    let intensity = fixed(take(tokens, index, "EBI intensity")?, 5, "EBI intensity")?;
-    let intensity = intensity
-        .strip_prefix('S')
-        .ok_or_else(|| invalid("EBI intensity must start with S"))?;
-    let time = fixed(take(tokens, index, "EBI time")?, 6, "EBI time")?;
-    let flags = fixed(take(tokens, index, "EBI flags")?, 2, "EBI flags")?;
-    validate_intensity(&intensity[0..2])?;
-    validate_intensity(&intensity[2..4])?;
-    validate_digits_or_slashes(flags, "EBI flags")?;
-    if time != "//////" {
-        validate_digits(time, "EBI time")?;
-        NaiveTime::parse_from_str(time, "%H%M%S").map_err(|_| invalid("EBI invalid HHMMSS"))?;
-    }
-    Ok(Ebi {
-        Chiiki: area.to_string(),
-        Shindo1: intensity[0..2].to_string(),
-        Shindo2: intensity[2..4].to_string(),
-        Time: time.to_string(),
-        Type: flags[0..1].to_string(),
-        Arrive: flags[1..2].to_string(),
+    Ok(Forecast {
+        epicenter,
+        magnitude,
+        assumed,
+        maximum,
+        rk,
+        rt,
+        rc,
+        areas,
     })
 }
 
-fn take<'a>(tokens: &[&'a str], index: &mut usize, field: &str) -> Result<&'a str, AppError> {
-    let token = tokens
-        .get(*index)
-        .copied()
-        .ok_or_else(|| invalid(format!("missing {field}")))?;
-    *index += 1;
-    Ok(token)
-}
+fn parse_warning<'a>(
+    fields: &mut Fields<'a>,
+    msg: &mut Message<'a>,
+    convention: Option<NcnConvention>,
+) -> Result<(), AppError> {
+    let ncpn = fields.prefixed("NCPN", 2)?;
+    let number =
+        serial(ncpn, convention)?.ok_or_else(|| invalid("NCPN requires a warning serial"))?;
+    msg.serial = Some(number);
+    let codes = &mut msg.codes;
+    codes.ncpn = Some(ncpn.to_owned());
+    let reduced = fields.fixed("reduced epicenter code", 4)?;
+    validate_numeric_code(reduced, "reduced epicenter code")?;
+    msg.reduced = Some(reduced);
+    msg.location = fields.location()?;
+    let canceled = codes.code_type == "48";
+    let prc = fields.flags("PRC")?;
+    codes.prc = Some(prc.to_owned());
+    codes.cai = fields.list("CAI", 4, "CPI")?;
+    codes.cpi = fields.list("CPI", 4, "CBI")?;
+    codes.cbi = fields.list("CBI", 3, "PAI")?;
+    codes.pai = fields.list("PAI", 4, "PPI")?;
+    codes.ppi = fields.list("PPI", 4, "PBI")?;
+    codes.pbi = fields.list("PBI", 3, if canceled { "9999" } else { "NCP" })?;
 
-fn fixed<'a>(token: &'a str, length: usize, field: &str) -> Result<&'a str, AppError> {
-    if token.is_ascii() && token.len() == length {
-        Ok(token)
-    } else {
-        Err(invalid(format!(
-            "{field} must be exactly {length} ASCII bytes"
-        )))
+    // No.40202, earthquake-25/26. Placeholders are whole lists, never
+    // additional areas. A first warning has no changes to a previous one.
+    if canceled && prc != "/////" || !canceled && number == 1 && !prc.starts_with("0000") {
+        return Err(invalid("PRC contradicts warning type or serial"));
     }
+    for (flag, (added, current)) in prc.bytes().zip([
+        (&codes.cai, &codes.pai),
+        (&codes.cpi, &codes.ppi),
+        (&codes.cbi, &codes.pbi),
+    ]) {
+        if canceled {
+            if [added, current]
+                .iter()
+                .any(|list| list.len() != 1 || !list[0].starts_with('/'))
+            {
+                return Err(invalid("warning cancellation requires unset area lists"));
+            }
+            continue;
+        }
+        let zero = |s: &String| s.bytes().all(|b| b == b'0');
+        if current.iter().any(|c| zero(c) || c.starts_with('/')) {
+            return Err(invalid("current warning areas cannot be placeholders"));
+        }
+        let changed = !zero(&added[0]);
+        if !matches!(flag, b'0' | b'1' | b'/') || (flag != b'/' && (flag == b'1') != changed) {
+            return Err(invalid("PRC contradicts added warning areas"));
+        }
+        if changed {
+            let all: HashSet<_> = current.iter().collect();
+            if !added.iter().all(|c| all.contains(c)) {
+                return Err(invalid("new warning areas must be current warning areas"));
+            }
+        } else if added.len() != 1 {
+            return Err(invalid("no-additions placeholder must be the only code"));
+        }
+    }
+    Ok(())
 }
 
-fn prefixed<'a>(token: &'a str, prefix: &str, body_len: usize) -> Result<&'a str, AppError> {
-    fixed(token, prefix.len() + body_len, prefix)?
-        .strip_prefix(prefix)
-        .ok_or_else(|| invalid(format!("expected {prefix}")))
+fn parse_ebi<'a>(fields: &mut Fields<'a>) -> Result<Area<'a>, AppError> {
+    let code = fields.fixed("EBI area", 3)?;
+    validate_digits(code, "EBI area")?;
+    let intensity = fields.prefixed("S", 4)?;
+    let upper =
+        intensity_value(&intensity[..2])?.ok_or_else(|| invalid("missing EBI upper intensity"))?;
+    let lower = intensity_value(&intensity[2..])?;
+    if matches!((lower.as_ref().and_then(IntensityValue::rank), upper.rank()), (Some(a), Some(b)) if a > b)
+    {
+        return Err(invalid("EBI lower bound exceeds upper bound"));
+    }
+    let time = fields.fixed("EBI time", 6)?;
+    if time != "//////" {
+        validate_digits(time, "EBI time")?;
+        check_hms(time, "EBI")?;
+    }
+    let flags = fields.fixed("EBI flags", 2)?;
+    validate_digits_or_slashes(flags, "EBI flags")?;
+    Ok(Area {
+        code,
+        upper,
+        lower,
+        time,
+        flags,
+    })
+}
+
+// Callers have checked width and ASCII digits before slicing the wire fields.
+fn pair(digits: &str) -> u8 {
+    let bytes = digits.as_bytes();
+    (bytes[0] - b'0') * 10 + (bytes[1] - b'0')
+}
+
+fn check_hms(raw: &str, field: &str) -> Result<(), AppError> {
+    Time::from_hms(pair(&raw[..2]), pair(&raw[2..4]), pair(&raw[4..]))
+        .map_err(|_| invalid(format!("invalid {field} time (HHMMSS)")))?;
+    Ok(())
 }
 
 fn parse_coordinate(
     token: &str,
     positive: char,
     negative: char,
-    digits: usize,
+    limit: f64,
 ) -> Result<Option<f64>, AppError> {
-    fixed(token, digits + 1, "coordinate")?;
-    if token[1..].chars().all(|character| character == '/') {
-        if token.starts_with([positive, negative, '/']) {
-            return Ok(None);
-        }
-        return Err(invalid("invalid unknown coordinate hemisphere"));
-    }
+    let Some(value) = numeric(&token[1..], "coordinate")? else {
+        return if token.starts_with([positive, negative, '/']) {
+            Ok(None)
+        } else {
+            Err(invalid("invalid unknown coordinate hemisphere"))
+        };
+    };
     let sign = match token.as_bytes()[0] as char {
         value if value == positive => 1.0,
         value if value == negative => -1.0,
         _ => return Err(invalid("invalid coordinate hemisphere")),
     };
-    validate_digits(&token[1..], "coordinate")?;
-    let value = token[1..]
-        .parse::<u32>()
-        .map_err(|_| invalid("invalid coordinate digits"))?;
-    let value = sign * f64::from(value) / 10.0;
-    if value.abs() > if positive == 'N' { 90.0 } else { 180.0 } {
+    let degrees = sign * value as f64 / 10.0;
+    if degrees.abs() > limit {
         return Err(invalid("coordinate out of range"));
     }
-    Ok(Some(value))
+    Ok(Some(degrees))
 }
 
-fn parse_unknown_i64(token: &str, length: usize, field: &str) -> Result<Option<i64>, AppError> {
-    fixed(token, length, field)?;
-    if token.chars().all(|c| c == '/') {
+fn numeric(token: &str, field: &str) -> Result<Option<i64>, AppError> {
+    if token.bytes().all(|b| b == b'/') {
         return Ok(None);
     }
-    validate_digits_or_slashes(token, field)?;
+    validate_digits(token, field)?;
     token
         .parse()
         .map(Some)
         .map_err(|_| invalid(format!("invalid {field}")))
 }
 
-fn parse_unknown_decimal(token: &str, length: usize, field: &str) -> Result<Option<f64>, AppError> {
-    fixed(token, length, field)?;
-    if token.chars().all(|c| c == '/') {
-        return Ok(None);
+fn intensity_value(token: &str) -> Result<Option<IntensityValue>, AppError> {
+    // 05/06 occur in official historical examples. Do not invent a
+    // strong/weak subdivision.
+    match token {
+        "//" => Ok(None),
+        "01" | "02" | "03" | "04" | "05" | "06" | "07" => {
+            Ok(Some(IntensityValue::from_text(&token[1..])))
+        }
+        "5-" | "5+" | "6-" | "6+" => Ok(Some(IntensityValue::from_text(token))),
+        _ => Err(invalid(format!("undefined Telegram intensity {token:?}"))),
     }
-    validate_digits(token, field)?;
-    token
-        .parse::<u32>()
-        .map(|value| Some(f64::from(value) / 10.0))
-        .map_err(|_| invalid(format!("invalid {field}")))
 }
 
-fn is_code_end(token: Option<&str>) -> bool {
-    matches!(token, Some("9999" | "9999="))
+fn valid_eip(value: &str) -> bool {
+    // // and station annotations (including letters) are not measurements.
+    match value.as_bytes() {
+        [b'H', b'1'..=b'9'] => false,
+        [b'-', b'0'..=b'9'] | b"//" => true,
+        _ => value.bytes().all(|b| b.is_ascii_alphanumeric()),
+    }
 }
 
 fn validate_digits(token: &str, field: &str) -> Result<(), AppError> {
@@ -601,40 +668,20 @@ fn validate_numeric_code(token: &str, field: &str) -> Result<(), AppError> {
     }
 }
 
-fn validate_datetime(token: &str) -> Result<(), AppError> {
-    validate_digits(token, "YYMMDDHHMMSS")?;
-    NaiveDateTime::parse_from_str(&format!("20{token}"), "%Y%m%d%H%M%S")
-        .map(|_| ())
-        .map_err(|_| invalid("invalid YYMMDDHHMMSS"))
-}
-
-fn validate_intensity(token: &str) -> Result<(), AppError> {
-    // 05/06 occur in historical official examples and are retained without
-    // inventing a strong/weak subdivision.
-    if matches!(
-        token,
-        "//" | "01" | "02" | "03" | "04" | "05" | "06" | "07" | "5-" | "5+" | "6-" | "6+"
-    ) {
-        Ok(())
-    } else {
-        Err(invalid(format!("undefined Telegram intensity {token:?}")))
-    }
-}
-
 /// Official NCN and NCPN serial encoding. Unset is not zero.
 pub fn decode_serial(raw: &str) -> Result<Option<u32>, AppError> {
     if raw.is_empty() || raw == "//" {
         return Ok(None);
     }
-    let b = raw.as_bytes();
-    if b.len() != 2 || !b[1].is_ascii_digit() {
+    let &[high, low @ b'0'..=b'9'] = raw.as_bytes() else {
         return Err(invalid("invalid NCN/NCPN serial"));
-    }
-    let number = match b[0] {
-        b'0'..=b'9' => u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'),
-        b'A'..=b'Z' => 100 + u32::from(b[0] - b'A') * 10 + u32::from(b[1] - b'0'),
+    };
+    let tens = match high {
+        b'0'..=b'9' => high - b'0',
+        b'A'..=b'Z' => high - b'A' + 10,
         _ => return Err(invalid("invalid serial")),
     };
+    let number = u32::from(tens) * 10 + u32::from(low - b'0');
     if number == 0 {
         return Err(invalid("serial 00 is not an information number"));
     }
@@ -653,16 +700,96 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::InvalidTelegram(message.into())
 }
 
+pub(crate) fn decoder(raw: &str) -> Result<Telegram, AppError> {
+    // This compatibility projection displays both historical and current NCN
+    // tokens. Only the semantic decoder assigns a protocol convention.
+    let msg = reader(raw, None)?;
+    let mut codes = msg.codes;
+    let (warn_type, number) = match (&codes.ncpn, &codes.ncn) {
+        (Some(serial), _) => ("一般向け", serial.clone()),
+        (_, Some(ncn)) => ("高度利用者向け", ncn[1..].to_owned()),
+        _ => ("", String::new()),
+    };
+    let mut result = Telegram {
+        CodeType: code_type(&codes.code_type).into(),
+        Section: section(&codes.section).into(),
+        MsgType: msg_type(&codes.message_type).into(),
+        CommandCode: codes.command.clone(),
+        WarnTime: format!("20{}", msg.sent_at),
+        EqTime: codes
+            .event_time
+            .take()
+            .map_or_default(|raw| format!("20{raw}")),
+        EqID: msg.event_id.unwrap_or_default().to_owned(),
+        WarnType: warn_type.into(),
+        WarnCode: codes
+            .ncn
+            .as_ref()
+            .map_or_default(|s| warn_code(&s[..1]).into()),
+        WarnNum: number,
+        ShinouLat: msg.location.latitude,
+        ShinouLng: msg.location.longitude,
+        ShinouDpth: msg.location.depth,
+        reduced_epicenter: msg.reduced.map(str::to_owned),
+        eip: std::mem::take(&mut codes.eip),
+        text: msg.text.map(str::to_owned),
+        Telegram: crate::input::telegram_for_json(raw),
+        ..Telegram::default()
+    };
+    if let Some(f) = msg.forecast {
+        result.Shinou = crate::codes::epicenter(f.epicenter)
+            .unwrap_or_default()
+            .into();
+        result.Magnitude = f.magnitude;
+        result.Shindo = shindo(f.maximum);
+        result.Rk1 = location_rank(&f.rk[..1]).into();
+        result.Rk2 = location_rank(&f.rk[1..2]).into();
+        result.Rk3 = rk3(&f.rk[2..3], msg.sent_at).into();
+        result.Rk4 = f.rk[3..4].into();
+        result.Rk5 = f.rk[4..].into();
+        result.Rt1 = rt1(&f.rt[..1]).into();
+        result.Rt2 = rt2(&f.rt[1..2]).into();
+        result.Rt3 = rt3(&f.rt[2..3]).into();
+        result.Rc1 = rc1(&f.rc[..1]).into();
+        result.Rc2 = rc2(&f.rc[1..2]).into();
+        result.Ebis = f
+            .areas
+            .into_iter()
+            .map(|e| Ebi {
+                Chiiki: crate::codes::region(e.code).unwrap_or_default().into(),
+                Shindo1: shindo(Some(e.upper)),
+                Shindo2: shindo(e.lower),
+                Time: e.time.to_owned(),
+                Type: ebiy1(&e.flags[..1]).into(),
+                Arrive: ebiy2(&e.flags[1..]).into(),
+            })
+            .collect();
+    }
+    // DecodedEew has always exposed the maximum directly in Shindo.
+    codes.maximum_intensity = None;
+    result.raw_codes = codes;
+    Ok(result)
+}
+
+fn shindo(value: Option<IntensityValue>) -> String {
+    match value {
+        Some(IntensityValue::FiveLower) => "5弱".into(),
+        Some(IntensityValue::FiveUpper) => "5強".into(),
+        Some(IntensityValue::SixLower) => "6弱".into(),
+        Some(IntensityValue::SixUpper) => "6強".into(),
+        Some(other) => other.as_str().into(),
+        None => "不明".into(),
+    }
+}
+
 // CodeType 基本コード
 fn code_type(code: &str) -> &'static str {
     match code {
         "35" => "最大予測震度のみの緊急地震速報",
-        "36" => "Ｍ、最大予測震度及び主要動到達予測時刻の緊急地震速報",
-        "37" => "Ｍ、最大予測震度及び主要動到達予測時刻の緊急地震速報",
+        "36" | "37" => "Ｍ、最大予測震度及び主要動到達予測時刻の緊急地震速報",
         "38" => "テスト電文",
-        "39" => "キャンセル報",
         "47" => "一般向け緊急地震速報",
-        "48" => "キャンセル報",
+        "39" | "48" => "キャンセル報",
         "61" => "リアルタイム震度（工学的基盤面の値）",
         _ => "",
     }
@@ -694,44 +821,8 @@ fn msg_type(code: &str) -> &'static str {
     }
 }
 
-// Shindo 震度
-fn shindo(code: &str) -> &'static str {
-    match code {
-        "01" => "1",
-        "02" => "2",
-        "03" => "3",
-        "04" => "4",
-        "05" => "5",
-        "06" => "6",
-        "5-" => "5弱",
-        "5+" => "5強",
-        "6-" => "6弱",
-        "6+" => "6強",
-        "07" => "7",
-        "//" => "不明",
-        _ => "",
-    }
-}
-
-// Rk1 データの確からしさ
-fn rk1(code: &str) -> &'static str {
-    match code {
-        "1" => "P 波／S 波レベル超え、IPF 法（1 点）、または仮定震源要素",
-        "2" => "IPF 法（2 点）",
-        "3" => "IPF 法（3 点／4 点）",
-        "4" => "IPF 法（5 点以上）",
-        "5" => "防災科研システム（4 点以下、または精度情報なし）",
-        "6" => "防災科研システム（5 点以上）",
-        "7" => "EPOS（海域〔観測網外〕）",
-        "8" => "EPOS（内陸〔観測網内〕）",
-        "9" => "予備",
-        "/" => "不明、未設定時、キャンセル時",
-        _ => "",
-    }
-}
-
-// Rk2 震源の深さの確からしさ
-fn rk2(code: &str) -> &'static str {
+// Rk1/Rk2 データの確からしさ
+fn location_rank(code: &str) -> &'static str {
     match code {
         "1" => "P 波／S 波レベル超え、IPF 法（1 点）、または仮定震源要素",
         "2" => "IPF 法（2 点）",
@@ -770,14 +861,7 @@ fn rt1(code: &str) -> &'static str {
     match code {
         "0" => "内陸",
         "1" => "海域",
-        "2" => "未定義",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
-        "9" => "未定義",
+        "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => "未定義",
         "/" => "不明、未設定時、キャンセル時、または仮定震源要素の場合",
         _ => "",
     }
@@ -788,14 +872,7 @@ fn rt2(code: &str) -> &'static str {
     match code {
         "0" => "緊急地震速報（予報）",
         "1" => "緊急地震速報（警報）",
-        "2" => "未定義",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
-        "9" => "未定義",
+        "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => "未定義",
         "/" => "不明、未設定時、キャンセル時",
         _ => "",
     }
@@ -804,15 +881,7 @@ fn rt2(code: &str) -> &'static str {
 // Rt3 予測手法
 fn rt3(code: &str) -> &'static str {
     match code {
-        "0" => "未定義",
-        "1" => "未定義",
-        "2" => "未定義",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => "未定義",
         "9" => {
             "震源とマグニチュードによる震度推定手法において震源要素が推定できず、 PLUM 法による震度予測のみが有効である場合"
         }
@@ -827,13 +896,7 @@ fn rc1(code: &str) -> &'static str {
         "0" => "ほとんど変化なし",
         "1" => "最大予測震度が1.0 以上大きくなった。",
         "2" => "最大予測震度が1.0 以上小さくなった。",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
-        "9" => "未定義",
+        "3" | "4" | "5" | "6" | "7" | "8" | "9" => "未定義",
         "/" => "不明、未設定時、キャンセル時",
         _ => "",
     }
@@ -847,10 +910,7 @@ fn rc2(code: &str) -> &'static str {
         "2" => "主として震源位置が変化したため(10.0km 以上)。",
         "3" => "Ｍ及び震源位置が変化したため(1 と2 の複合条件)。",
         "4" => "震源の深さが変化したため(上記のいずれにもあてはまらず、30.0km 以上の 変化)。",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
+        "5" | "6" | "7" | "8" => "未定義",
         "9" => "PLUM 法による予測により変化したため。",
         "/" => "不明、未設定時、キャンセル時",
         _ => "",
@@ -862,14 +922,7 @@ fn ebiy1(code: &str) -> &'static str {
     match code {
         "0" => "予報",
         "1" => "警報",
-        "2" => "未定義",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
-        "9" => "未定義",
+        "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => "未定義",
         "/" => "不明または未設定時",
         _ => "",
     }
@@ -880,33 +933,9 @@ fn ebiy2(code: &str) -> &'static str {
     match code {
         "0" => "未到達",
         "1" => "既に到達と予測",
-        "2" => "未定義",
-        "3" => "未定義",
-        "4" => "未定義",
-        "5" => "未定義",
-        "6" => "未定義",
-        "7" => "未定義",
-        "8" => "未定義",
+        "2" | "3" | "4" | "5" | "6" | "7" | "8" => "未定義",
         "9" => "主要動到達時刻の予測なし（PLUM 法による予測）",
         "/" => "不明または未設定時",
-        _ => "",
-    }
-}
-
-// WarnType 電文タイプ
-fn warn_type(code: &str) -> &'static str {
-    match code {
-        "NCN" => "高度利用者向け",
-        "NPN" => "一般向け",
-        "NCPN" => "一般向け",
-        "PRC" => "強い揺れが推定される地域の追加",
-        "EBI" => "予想震度と到達時間",
-        "CAI" => "新たに追加された強い揺れが推定される地方",
-        "CPI" => "新たに追加された強い揺れが推定される県",
-        "CBI" => "新たに追加された強い揺れが推定される地域",
-        "PAI" => "強い揺れが推定される地方",
-        "PPI" => "強い揺れが推定される県",
-        "PBI" => "強い揺れが推定される地域",
         _ => "",
     }
 }
@@ -921,102 +950,5 @@ fn warn_code(code: &str) -> &'static str {
         "9" => "最終",
         "/" => "不明、未設定時",
         _ => "",
-    }
-}
-
-fn shinou_code(code: &str) -> &'static str {
-    crate::codes::epicenter(code).unwrap_or("")
-}
-
-fn chiiki_code(code: &str) -> &'static str {
-    crate::codes::region(code).unwrap_or("")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::input::telegram_for_json;
-
-    const DATA: &str = include_str!("../data.txt");
-
-    #[test]
-    fn data_txt_regression_and_all_ebi_blocks() {
-        let decoded = decoder(DATA, telegram_for_json(DATA)).unwrap();
-        assert_eq!(decoded.EqID, "20240101161010");
-        assert_eq!(decoded.WarnNum, "46");
-        assert_eq!(decoded.ShinouLat, Some(37.6));
-        assert_eq!(decoded.ShinouLng, Some(137.2));
-        assert_eq!(decoded.ShinouDpth, Some(10));
-        assert_eq!(decoded.Magnitude, Some(7.4));
-        assert_eq!(decoded.Shindo, "7");
-        assert_eq!(decoded.Ebis.len(), 45);
-        assert!(decoded.Telegram.ends_with('='));
-        assert!(!decoded.Telegram.contains('\n'));
-    }
-
-    #[test]
-    fn single_line_and_multiline_telegrams_decode_identically() {
-        let single = telegram_for_json(DATA);
-        let multiline = single
-            .replacen(" C11 ", " C11\n", 1)
-            .replacen(" ND", "\nND", 1)
-            .replacen(" 495 ", "\n495 ", 1)
-            .replacen(" EBI ", "\nEBI ", 1)
-            .replacen(" 9999=", "\n9999=", 1);
-        let one = reader(&single).unwrap();
-        let many = reader(&multiline).unwrap();
-        assert_eq!(one.Ebis.len(), many.Ebis.len());
-        assert_eq!(one.EqID, many.EqID);
-        assert_eq!(one.Magnitude, many.Magnitude);
-    }
-
-    #[test]
-    fn south_and_west_coordinates_are_negative() {
-        let telegram = "37 03 00 260716090200 C11 260716090107 ND20260716090114 NCN001 JD////////////// JN/// 340 S357 W1407 050 45 03 RK44559 RT00/// RC0//// 9999=";
-        let decoded = decoder(telegram, telegram.to_string()).unwrap();
-        assert_eq!(decoded.ShinouLat, Some(-35.7));
-        assert_eq!(decoded.ShinouLng, Some(-140.7));
-    }
-
-    #[test]
-    fn slash_accuracy_values_decode_as_unknown() {
-        let telegram = "39 03 10 260716090200 C11 260716090107 ND20260716090114 NCN001 JD////////////// JN/// /// N/// E//// /// // // RK///// RT///// RC///// 9999=";
-        let decoded = decoder(telegram, telegram.to_string()).unwrap();
-        assert_eq!(decoded.CodeType, "キャンセル報");
-        assert_eq!(decoded.MsgType, "取り消し");
-        assert_eq!(decoded.EqID, "20260716090114");
-        assert_eq!(decoded.Rk1, "不明、未設定時、キャンセル時");
-        assert_eq!(decoded.Rk2, "不明、未設定時、キャンセル時");
-        assert_eq!(decoded.Rt2, "不明、未設定時、キャンセル時");
-        assert_eq!(decoded.Rc2, "不明、未設定時、キャンセル時");
-    }
-
-    #[test]
-    fn incomplete_telegram_is_an_error() {
-        let without_end = DATA.trim_end_matches('=').trim_end();
-        assert!(matches!(
-            reader(without_end),
-            Err(AppError::InvalidTelegram(_))
-        ));
-    }
-
-    #[test]
-    fn telegram_json_display_preserves_internal_spaces() {
-        let telegram = "37  03 00 260716090200 C11\n\n260716090107\nND20260716090114 NCN001 JD////////////// JN///\n340 N357 E1407 050 45 03 RK44559 RT00/// RC0////\n9999=";
-        let display = telegram_for_json(telegram);
-        assert!(display.starts_with("37  03"));
-        assert!(!display.contains('\n'));
-        let decoded = decoder(telegram, display.clone()).unwrap();
-        assert_eq!(decoded.Telegram, display);
-    }
-
-    #[test]
-    fn direct_code_48_warning_cancellation_is_supported() {
-        let telegram = "48 03 10 061004150300 C11 061004145930 ND20061004145955 NCPN02 9762 N336 E1362 040 PRC///// CAI //// CPI //// CBI /// PAI //// PPI //// PBI /// 9999=";
-        let decoded = decoder(telegram, telegram.to_string()).unwrap();
-        assert_eq!(decoded.MsgType, "取り消し");
-        assert_eq!(decoded.EqID, "20061004145955");
-        assert_eq!(decoded.WarnType, "一般向け");
-        assert_eq!(decoded.WarnNum, "02");
     }
 }

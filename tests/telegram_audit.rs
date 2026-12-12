@@ -2,8 +2,10 @@
 //! basic-2 (9999 versus '='), earthquake-4/24 (NCN/NCPN), earthquake-8
 //! (independent EBI flags and PLUM time), earthquake-33/34 (EIP).
 use eew_parser::{
-    InfoType, NcnConvention, decode_telegram_legacy, parse_telegram, parse_telegram_with_convention,
+    EewError, InfoType, NcnConvention, decode_telegram_legacy, parse_telegram,
+    parse_telegram_with_convention,
 };
+use std::fmt::Write;
 
 const FORECAST: &str = "37 03 00 261106235959 C11 261106235950 ND20261106235950 NCN001 JD////////////// JN/// 741 N328 E1307 010 55 5- RK44554 RT01/// RC00/// EBI 741 S5-04 000005 10 9999=";
 const WARNING: &str = include_str!("fixtures/official_telegram/manual-47.telegram");
@@ -83,6 +85,9 @@ fn invalid_numeric_lexemes_are_rejected_by_both_public_decoders() {
         ("37 03 00", "37 XX 00"),
         ("261106235959", "261106250000"),
         ("261106235950", "261132235950"),
+        ("261106235950", "230229235950"),
+        ("261106235959", "161231235960"),
+        ("000005 10", "235960 10"),
         ("ND20261106235950", "ND2026110623595X"),
         ("NCN001", "NCN000"),
         ("NCN001", "NCN0a0"),
@@ -90,6 +95,16 @@ fn invalid_numeric_lexemes_are_rejected_by_both_public_decoders() {
         ("N328", "N+28"),
         ("E1307", "E+307"),
         ("010 55", "010 +5"),
+        ("010 55", "701 55"),
+        ("JN///", "JN!//"),
+        ("37 03 00", "37 03 10"),
+        ("55 5-", "55 //"),
+        ("N328", "N///"),
+        ("RT01///", "RT00///"),
+        ("RT01///", "RT/19//"),
+        ("EBI 741", "EBI ///"),
+        ("S5-04", "S//04"),
+        ("S5-04", "S045-"),
         ("55 5-", "55 00"),
         ("EBI 741", "EBI 7/1"),
         ("S5-04", "SXX04"),
@@ -106,6 +121,29 @@ fn invalid_numeric_lexemes_are_rejected_by_both_public_decoders() {
             decode_telegram_legacy(input.as_bytes()).is_err(),
             "legacy accepted {to}"
         );
+    }
+}
+
+#[test]
+fn jst_years_have_a_fixed_century_and_a_valid_calendar_in_both_views() {
+    for (day, expected) in [
+        ("000229", "2000-02-29"),
+        ("700101", "2070-01-01"),
+        ("991231", "2099-12-31"),
+    ] {
+        let raw = FORECAST.replace("261106", day);
+        let report = parse_telegram(raw.as_bytes()).unwrap();
+        let legacy = decode_telegram_legacy(raw.as_bytes()).unwrap();
+        assert_eq!(
+            report.message_time().unwrap(),
+            format!("{expected}T23:59:59+09:00")
+        );
+        assert_eq!(
+            report.body.earthquake.unwrap().origin_time.unwrap(),
+            format!("{expected}T23:59:50+09:00")
+        );
+        assert_eq!(legacy.WarnTime, format!("20{day}235959"));
+        assert_eq!(legacy.EqTime, format!("20{day}235950"));
     }
 }
 
@@ -180,5 +218,120 @@ fn station_names_use_the_current_table_and_preserve_documented_retired_aliases()
     assert_eq!(
         parsed.source.unwrap().code_table_version.as_deref(),
         Some("2026-11-04")
+    );
+}
+
+#[test]
+fn legacy_display_keeps_raw_serial_signed_coordinates_and_original_spacing() {
+    let raw = FORECAST
+        .replace("37 03", "37  03")
+        .replace(" C11 ", " C11\n")
+        .replace("N328 E1307", "S328 W1307")
+        .replace("NCN001", "NCN9A1");
+    let decoded = decode_telegram_legacy(raw.as_bytes()).unwrap();
+    assert_eq!(decoded.ShinouLat, Some(-32.8));
+    assert_eq!(decoded.ShinouLng, Some(-130.7));
+    assert_eq!(decoded.WarnTime, "20261106235959");
+    assert_eq!(decoded.serial_token(), Some("A1"));
+    assert_eq!(decoded.serial(), Some(101));
+    assert!(decoded.is_final());
+    assert_eq!(decoded.Telegram, raw.replace('\n', " "));
+    let cancel = decode_telegram_legacy(include_bytes!(
+        "fixtures/official_telegram/manual-39.telegram"
+    ))
+    .unwrap();
+    assert_eq!(cancel.Rk1, "不明、未設定時、キャンセル時");
+    assert_eq!(cancel.Rt2, cancel.Rk1);
+    assert_eq!(cancel.Rc2, cancel.Rk1);
+    assert!(cancel.ShinouLat.is_none() && cancel.Magnitude.is_none());
+}
+
+#[test]
+fn fixed_and_unset_values_follow_the_product_and_report_type() {
+    let gal = include_str!("fixtures/official_telegram/manual-35.telegram");
+    let cancel = include_str!("fixtures/official_telegram/manual-39.telegram");
+    let plum = include_str!("fixtures/expected/official_plum_warning.telegram");
+    for raw in [
+        gal.replace("// 5-", "45 5-"),
+        gal.replace("// 5-", "// 04"),
+        cancel.replace("03 10", "03 00"),
+        cancel.replace("RK/////", "RK44554"),
+        REALTIME.replace("04 00", "04 10"),
+        REALTIME.replace("P56", "P!5"),
+        REALTIME.replace("P56", "PH1"),
+        plum.replace("010 10", "010 20"),
+        plum.replace("215811 19", "215811 10"),
+        plum.replace("PRC00009", "PRC00000"),
+    ] {
+        assert!(parse_telegram(raw.as_bytes()).is_err(), "{raw}");
+        assert!(decode_telegram_legacy(raw.as_bytes()).is_err(), "{raw}");
+    }
+    let station_note = REALTIME.replace("P56", "PZZ");
+    let report = parse_telegram(station_note.as_bytes()).unwrap();
+    assert_eq!(report.source.unwrap().telegram.unwrap().eip[0].1, "ZZ");
+    assert_eq!(report.body.intensity.unwrap().stations.unwrap()[0].k, None);
+    let outer_only = plum.replace("RT/19//", "RT/1///");
+    let report = parse_telegram(outer_only.as_bytes()).unwrap();
+    assert_eq!(
+        report.body.earthquake.unwrap().condition.as_deref(),
+        Some("仮定震源要素")
+    );
+}
+
+#[test]
+fn warning_changes_must_agree_with_the_current_lists_and_embedded_forecast() {
+    let update = WARNING
+        .replace("NCPN01", "NCPN02")
+        .replace("PRC0000/", "PRC0119/")
+        .replace("CPI 0000", "CPI 9240")
+        .replace("CBI 000", "CBI 462");
+    let report = parse_telegram(update.as_bytes()).unwrap();
+    let areas = report.body.regions.unwrap();
+    assert_eq!(areas[0].kind.last_kind.as_ref().unwrap().code, "00");
+    assert_eq!(areas[1].kind.last_kind.as_ref().unwrap().code, "31");
+    for bad in [
+        update.replace("NCPN02", "NCPN01"),
+        update.replace("CPI 9240", "CPI 0000"),
+        update.replace("CBI 462", "CBI 999"),
+        update.replace("PAI 9936", "PAI ////"),
+        update.replace("PPI 9240", "PPI 9240 9240"),
+        update.replace("469 N336", "469 N337"),
+        update.replace("RT11///", "RT10///"),
+        update.replace("EBI 462", "EBI 999"),
+        update.replacen("150030 10", "150030 00", 1),
+    ] {
+        assert!(parse_telegram(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn deep_hypocenter_requires_plum_for_regional_forecasts() {
+    let raw = include_str!("fixtures/official_telegram/manual-37.telegram");
+    assert!(parse_telegram(raw.replace("010 75", "150 75").as_bytes()).is_ok());
+    let deep = raw.replace("010 75", "160 75");
+    assert!(parse_telegram(deep.as_bytes()).is_err());
+    assert!(parse_telegram(deep.replace(" 10", " 19").as_bytes()).is_ok());
+}
+
+#[test]
+fn code_token_budget_bounds_station_lists_but_not_the_appended_text() {
+    let mut raw = REALTIME.split_once("EIP").unwrap().0.to_owned();
+    raw.push_str("EIP");
+    for i in 0..32_768 {
+        write!(raw, " {i:07} P56").unwrap();
+    }
+    raw.push_str(" 9999=");
+    assert!(
+        matches!(parse_telegram(raw.as_bytes()), Err(EewError::InvalidTelegram(reason)) if reason.contains("tokens"))
+    );
+    let text = "x ".repeat(65_537);
+    let message = format!("38 03 20 191120000001 C11 9999\n{text}=");
+    assert_eq!(
+        parse_telegram(message.as_bytes())
+            .unwrap()
+            .body
+            .text
+            .as_deref(),
+        Some(text.trim())
     );
 }

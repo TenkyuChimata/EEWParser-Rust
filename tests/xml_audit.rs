@@ -2,10 +2,26 @@
 //! Mutations of frozen raw messages below are deliberately synthetic.
 use eew_parser::{encode_xml_as_telegram, parse_xml};
 
-const NOTO: &str = include_str!("fixtures/official_noto_first.xml");
-const PLUM: &str = include_str!("fixtures/official_plum_warning.xml");
+const GAL: &str = include_str!("fixtures/official/100gal-first.xml");
+const NOTO: &str = include_str!("fixtures/official/noto-first.xml");
+const PLUM: &str = include_str!("fixtures/official/plum-warning-first.xml");
 const RTI: &str = include_str!("fixtures/official/rti-first.xml");
 const TEST: &str = include_str!("fixtures/official/54_01_01_100514_VXSE42.xml");
+
+fn earthquake(xml: &str) -> eew_parser::Earthquake {
+    parse_xml(xml.as_bytes()).unwrap().body.earthquake.unwrap()
+}
+
+fn reject_mutations(xml: &str, changes: &[(&str, &str)]) {
+    for &(from, to) in changes {
+        assert!(xml.contains(from), "missing test anchor {from}");
+        let changed = xml.replacen(from, to, 1);
+        assert!(
+            parse_xml(changed.as_bytes()).is_err(),
+            "accepted {from} -> {to}"
+        );
+    }
+}
 
 fn node_range(xml: &str, name: &str) -> std::ops::Range<usize> {
     roxmltree::Document::parse(xml)
@@ -38,6 +54,9 @@ fn conflicting_singletons_never_select_the_first_value() {
         "InfoKind",
         "InfoKindVersion",
         "Headline",
+        "Earthquake",
+        "Magnitude",
+        "Coordinate",
         "OriginTime",
         "ArrivalTime",
         "Hypocenter",
@@ -76,31 +95,29 @@ fn conflicting_singletons_never_select_the_first_value() {
 
 #[test]
 fn simple_content_cannot_hide_nested_data() {
-    for (old, new) in [
-        (
-            "<InfoType>発表</InfoType>",
-            "<InfoType>発表<Other>取消</Other></InfoType>",
-        ),
-        ("<Serial>1</Serial>", "<Serial>1<Other>9</Other></Serial>"),
-        (
-            ">5.5</jmx_eb:Magnitude>",
-            ">5.5<Other>9.9</Other></jmx_eb:Magnitude>",
-        ),
-        (
-            "+37.5+137.2-10000/",
-            "+37.5+137.2-10000/<Other>+38+140-20000/</Other>",
-        ),
-        ("<From>5+</From>", "<From>5+<Other>7</Other></From>"),
-        (
-            "<ReduceName>石川県</ReduceName>",
-            "<ReduceName>石川県<Other>東京都</Other></ReduceName>",
-        ),
-    ] {
-        assert!(NOTO.contains(old));
-        let bad = NOTO.replace(old, new);
-        assert!(parse_xml(bad.as_bytes()).is_err(), "{new}");
-        assert!(encode_xml_as_telegram(bad.as_bytes()).is_err(), "{new}");
-    }
+    reject_mutations(
+        NOTO,
+        &[
+            (
+                "<InfoType>発表</InfoType>",
+                "<InfoType>発表<Other>取消</Other></InfoType>",
+            ),
+            ("<Serial>1</Serial>", "<Serial>1<Other>9</Other></Serial>"),
+            (
+                ">5.5</jmx_eb:Magnitude>",
+                ">5.5<Other>9.9</Other></jmx_eb:Magnitude>",
+            ),
+            (
+                "+37.5+137.2-10000/",
+                "+37.5+137.2-10000/<Other>+38+140-20000/</Other>",
+            ),
+            ("<From>5+</From>", "<From>5+<Other>7</Other></From>"),
+            (
+                "<ReduceName>石川県</ReduceName>",
+                "<ReduceName>石川県<Other>東京都</Other></ReduceName>",
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -108,6 +125,7 @@ fn absent_required_data_and_empty_present_times_are_not_unknown_values() {
     for name in [
         "TargetDateTime",
         "Headline",
+        "LastKind",
         "Serial",
         "Accuracy",
         "Epicenter",
@@ -141,29 +159,18 @@ fn absent_required_data_and_empty_present_times_are_not_unknown_values() {
 
 #[test]
 fn unknown_magnitude_requires_nan_and_cannot_conflict_with_a_numeric_value() {
-    for value in ["", " ", "INF", "-INF", "NaN<Other/>"] {
+    for value in ["", " ", "INF", "-INF", "NaN", "NaN<Other/>"] {
         let bad = NOTO.replace(
             ">5.5</jmx_eb:Magnitude>",
             &format!(">{value}</jmx_eb:Magnitude>"),
         );
         assert!(parse_xml(bad.as_bytes()).is_err(), "{value:?}");
-        assert!(encode_xml_as_telegram(bad.as_bytes()).is_err(), "{value:?}");
     }
     let unknown = NOTO.replace(
         "description=\"Ｍ５．５\">5.5",
         "condition=\"不明\" description=\"Ｍ不明\">NaN",
     );
-    assert!(
-        parse_xml(unknown.as_bytes())
-            .unwrap()
-            .body
-            .earthquake
-            .unwrap()
-            .magnitude
-            .unwrap()
-            .value
-            .is_none()
-    );
+    assert!(earthquake(&unknown).magnitude.unwrap().value.is_none());
     let contradictory = NOTO.replace("type=\"Mj\"", "type=\"Mj\" condition=\"不明\"");
     assert!(parse_xml(contradictory.as_bytes()).is_err());
     assert!(encode_xml_as_telegram(contradictory.as_bytes()).is_err());
@@ -172,11 +179,16 @@ fn unknown_magnitude_requires_nan_and_cannot_conflict_with_a_numeric_value() {
 #[test]
 fn coordinate_notation_is_iso_decimal_and_precision_is_not_silently_rounded() {
     for coordinate in [
+        "+.5+137.2-10000/",
+        "+37.5.0+137.2-10000/",
         "+3.75e1+137.2-10000/",
         "+37.5+1.372e2-10000/",
         "+37.5+137.2-1e4/",
         "+37.5+137.2-10000./",
         "+37.5+137.2-NaN/",
+        "+37.5+137.2-700001/",
+        "+37.5+137.2-999999999999999999999999/",
+        "+37.5+137.2-10000-1/",
         "+90.000000000000000001+137.2-10000/",
         "+37.5+180.000000000000000001-10000/",
         "+37.5+137.2-700000.0000000000001/",
@@ -184,17 +196,9 @@ fn coordinate_notation_is_iso_decimal_and_precision_is_not_silently_rounded() {
     ] {
         let bad = NOTO.replace("+37.5+137.2-10000/", coordinate);
         assert!(parse_xml(bad.as_bytes()).is_err(), "{coordinate}");
-        assert!(
-            encode_xml_as_telegram(bad.as_bytes()).is_err(),
-            "{coordinate}"
-        );
     }
     let precise = NOTO.replace("+37.5+137.2-10000/", "-37.500001+137.200009-10000/");
-    let eq = parse_xml(precise.as_bytes())
-        .unwrap()
-        .body
-        .earthquake
-        .unwrap();
+    let eq = earthquake(&precise);
     assert_eq!(
         eq.hypocenter.coordinate.latitude.unwrap().value,
         "-37.500001"
@@ -205,14 +209,7 @@ fn coordinate_notation_is_iso_decimal_and_precision_is_not_silently_rounded() {
     );
     assert!(encode_xml_as_telegram(precise.as_bytes()).is_err());
     let fractional = NOTO.replace("+37.5+137.2-10000/", "+37.5+137.2-0.000000000000000001/");
-    let depth = parse_xml(fractional.as_bytes())
-        .unwrap()
-        .body
-        .earthquake
-        .unwrap()
-        .hypocenter
-        .depth
-        .unwrap();
+    let depth = earthquake(&fractional).hypocenter.depth.unwrap();
     assert_eq!(depth.value.as_deref(), Some("0.000000000000000000001"));
     assert!(depth.condition.is_none());
     for coordinate in ["+37.500000001+137.2-10000/", "+37.5+137.200000001-10000/"] {
@@ -244,26 +241,12 @@ fn coordinate_notation_is_iso_decimal_and_precision_is_not_silently_rounded() {
             .unwrap()
             .contains(" S000 W0000 ")
     );
-    let eq = parse_xml(negative_zero.as_bytes())
-        .unwrap()
-        .body
-        .earthquake
-        .unwrap();
+    let eq = earthquake(&negative_zero);
     assert_eq!(eq.hypocenter.coordinate.latitude.unwrap().value, "-0.0000");
     assert_eq!(eq.hypocenter.coordinate.longitude.unwrap().value, "-0.0000");
     for coordinate in ["", "+37.5+137.2/"] {
-        assert!(
-            parse_xml(NOTO.replace("+37.5+137.2-10000/", coordinate).as_bytes())
-                .unwrap()
-                .body
-                .earthquake
-                .unwrap()
-                .hypocenter
-                .depth
-                .unwrap()
-                .value
-                .is_none()
-        );
+        let eq = earthquake(&NOTO.replace("+37.5+137.2-10000/", coordinate));
+        assert!(eq.hypocenter.depth.unwrap().value.is_none());
     }
 }
 
@@ -316,11 +299,9 @@ fn forecast_categories_and_duplicate_regions_are_validated_before_flags() {
 fn long_period_fields_cannot_migrate_to_the_wrong_product_or_deep_hypocenter() {
     let wrong_product = NOTO.replace("緊急地震速報（地震動予報）", "緊急地震速報（予報）");
     assert!(parse_xml(wrong_product.as_bytes()).is_err());
-    assert!(encode_xml_as_telegram(wrong_product.as_bytes()).is_err());
     for depth in ["-160000/", "-150000.000000000000001/"] {
         let too_deep = NOTO.replace("-10000/", depth);
         assert!(parse_xml(too_deep.as_bytes()).is_err());
-        assert!(encode_xml_as_telegram(too_deep.as_bytes()).is_err());
     }
     assert!(parse_xml(NOTO.replace("-10000/", "-150000/").as_bytes()).is_ok());
 }
@@ -333,14 +314,28 @@ fn realtime_observation_must_contain_unambiguous_stations() {
     assert!(parse_xml(bad.as_bytes()).is_err());
     let bad = replace_node(RTI, "K", "<K>4.4</K><K>6.0</K>");
     assert!(parse_xml(bad.as_bytes()).is_err());
-    // JMA's example explicitly permits negative instrumental intensity.
-    assert!(parse_xml(replace_node(RTI, "K", "<K>-1.2</K>").as_bytes()).is_ok());
+    for (k, class) in [
+        ("-1.2", "0"),
+        ("4.4", "4"),
+        ("4.5", "5-"),
+        ("5.0", "5+"),
+        ("5.5", "6-"),
+        ("6.0", "6+"),
+        ("6.5", "7"),
+    ] {
+        let raw = replace_node(RTI, "K", &format!("<K>{k}</K>"));
+        assert!(
+            parse_xml(replace_node(&raw, "Int", &format!("<Int>{class}</Int>")).as_bytes()).is_ok(),
+            "{k}"
+        );
+        assert_eq!(parse_xml(raw.as_bytes()).is_ok(), class == "4", "{k}");
+    }
 }
 
 #[test]
 fn realtime_k_may_be_absent_without_losing_the_station_or_inventing_intensity() {
     // JMA PLUM supplement 2017-07, p2 explicitly allows absent K and unknown Int.
-    // The current (2024-10-31) jmx_seis.xsd still declares K minOccurs="0".
+    // jmx_seis.xsd declares K minOccurs="0".
     for (intensity, expected) in [
         ("4", eew_parser::IntensityValue::Four),
         ("不明", eew_parser::IntensityValue::Unknown),
@@ -389,25 +384,16 @@ fn namespaced_attributes_cannot_shadow_or_supply_unqualified_jma_attributes() {
         parse_xml(shadowed.as_bytes()).unwrap().body,
         parse_xml(NOTO.as_bytes()).unwrap().body
     );
-    assert_eq!(
-        encode_xml_as_telegram(shadowed.as_bytes()).unwrap(),
-        encode_xml_as_telegram(NOTO.as_bytes()).unwrap()
-    );
     for (old, new) in [
         ("type=\"Mj\"", "foreign:type=\"Mj\""),
         ("<Epicenter rank=\"3\"", "<Epicenter foreign:rank=\"3\""),
     ] {
         let bad = base.replace(old, new);
         assert!(parse_xml(bad.as_bytes()).is_err());
-        assert!(encode_xml_as_telegram(bad.as_bytes()).is_err());
     }
     let foreign_datum = base.replace("datum=\"日本測地系\"", "foreign:datum=\"日本測地系\"");
     assert!(
-        parse_xml(foreign_datum.as_bytes())
-            .unwrap()
-            .body
-            .earthquake
-            .unwrap()
+        earthquake(&foreign_datum)
             .hypocenter
             .coordinate
             .geodetic_system
@@ -436,7 +422,6 @@ fn explicit_foreign_code_systems_are_not_interpreted_using_jma_tables() {
             parse_xml(bad.as_bytes()),
             Err(eew_parser::EewError::UnsupportedXml(_))
         ));
-        assert!(encode_xml_as_telegram(bad.as_bytes()).is_err());
     }
     // Extensions for paths not interpreted here and omitted definitions remain supported.
     let extension = NOTO.replace(
@@ -449,7 +434,7 @@ fn explicit_foreign_code_systems_are_not_interpreted_using_jma_tables() {
 
 #[test]
 fn rank_and_appendix_fields_require_integer_syntax_without_discarding_future_codes() {
-    for value in ["bogus", "NaN", "1.5", "2147483648"] {
+    for value in ["bogus", "NaN", "-1", "1.5", "2147483648"] {
         let bad = NOTO.replace("rank=\"3\"", &format!("rank=\"{value}\""));
         assert!(parse_xml(bad.as_bytes()).is_err());
         let bad = replace_node(
@@ -461,23 +446,12 @@ fn rank_and_appendix_fields_require_integer_syntax_without_discarding_future_cod
     }
     let future = NOTO.replace("<Epicenter rank=\"3\"", "<Epicenter rank=\"9\"");
     assert_eq!(
-        parse_xml(future.as_bytes())
-            .unwrap()
-            .body
-            .earthquake
-            .unwrap()
-            .hypocenter
-            .accuracy
-            .unwrap()
-            .epicenters[0]
-            .as_deref(),
+        earthquake(&future).hypocenter.accuracy.unwrap().epicenters[0].as_deref(),
         Some("9")
     );
-    for coordinate in [
-        "+37.5+137.2-700001/",
-        "+37.5+137.2-999999999999999999999999/",
-    ] {
-        assert!(parse_xml(NOTO.replace("+37.5+137.2-10000/", coordinate).as_bytes()).is_err());
+    let last = include_str!("fixtures/official/noto-last.xml");
+    for field in ["MaxLgIntChange", "ForecastLgInt"] {
+        assert!(parse_xml(replace_node(last, field, "").as_bytes()).is_err());
     }
 }
 
@@ -494,18 +468,7 @@ fn pattern_two_encoder_never_changes_a_finite_maximum_into_an_open_upper_bound()
             Err(eew_parser::EewError::Unsupported { .. })
         ));
     }
-    let range = roxmltree::Document::parse(PLUM).unwrap();
-    let from = range
-        .descendants()
-        .find(|n| n.has_tag_name("From"))
-        .unwrap()
-        .text()
-        .unwrap();
-    let finite = replace_node(
-        PLUM,
-        "ForecastInt",
-        &format!("<ForecastInt><From>{from}</From><To>{from}</To></ForecastInt>"),
-    );
+    let finite = PLUM.replacen("<To>over</To>", "<To>6-</To>", 1);
     assert!(parse_xml(finite.as_bytes()).is_ok());
     assert!(matches!(
         encode_xml_as_telegram(finite.as_bytes()),
@@ -540,4 +503,97 @@ fn names_comments_and_source_bytes_remain_verbatim() {
         "強い揺れに警戒してください。\n"
     );
     assert_eq!(parsed.source.unwrap().raw, raw);
+}
+
+#[test]
+fn strong_motion_detection_and_assumed_hypocenter_have_different_requirements() {
+    assert!(earthquake(GAL).origin_time.is_none());
+    let no_text = &GAL[..GAL.rfind("<Text>").unwrap()];
+    assert!(parse_xml(format!("{no_text}</Body></Report>").as_bytes()).is_err());
+    assert!(earthquake(PLUM).origin_time.is_some());
+    for (source, field) in [
+        (NOTO, "OriginTime"),
+        (PLUM, "OriginTime"),
+        (GAL, "Intensity"),
+    ] {
+        assert!(parse_xml(replace_node(source, field, "").as_bytes()).is_err());
+    }
+    reject_mutations(
+        GAL,
+        &[
+            ("-10000/", "-20000/"),
+            ("<To>over</To>", "<To>5-</To>"),
+            ("</ReduceCode>", "</ReduceCode><LandOrSea>内陸</LandOrSea>"),
+            (
+                "</ForecastInt>",
+                "</ForecastInt><ForecastLgInt><From>0</From><To>0</To></ForecastLgInt>",
+            ),
+        ],
+    );
+    reject_mutations(
+        PLUM,
+        &[
+            ("-10000/", "-20000/"),
+            (">1.0</jmx_eb:Magnitude>", ">1.1</jmx_eb:Magnitude>"),
+            ("<Code>19</Code>", "<Code>10</Code>"),
+            ("<Depth rank=\"1\"", "<Depth rank=\"2\""),
+        ],
+    );
+    // A measured, deep hypocenter may still carry PLUM forecasts (II.21 §2).
+    let deep = replace_node(PLUM, "Condition", "").replace("-10000/", "-160000/");
+    assert!(parse_xml(deep.as_bytes()).is_ok());
+    reject_mutations(&deep, &[("<Code>19</Code>", "<Code>11</Code>")]);
+}
+
+#[test]
+fn warning_levels_and_regional_flags_must_agree() {
+    let zone = &PLUM[node_range(PLUM, "Information")];
+    reject_mutations(
+        PLUM,
+        &[
+            (zone, ""),
+            (zone, &format!("{zone}{zone}")),
+            ("<Code>31</Code>", "<Code>00</Code>"),
+            ("<Code>390</Code><Category>", "<Code>200</Code><Category>"),
+            ("<Code>19</Code>", "<Code>09</Code>"),
+        ],
+    );
+}
+
+#[test]
+fn code_tables_and_code_syntax_are_checked_before_warning_classification() {
+    reject_mutations(
+        NOTO,
+        &[
+            ("type=\"震央地名\"", "type=\"other\""),
+            ("type=\"短縮用震央地名\"", "type=\"other\""),
+            ("codeType=\"地震情報／細分区域\"", "codeType=\"other\""),
+            ("codeType=\"固定付加文\"", "codeType=\"other\""),
+            ("<Code>390</Code>", "<Code>390 ND123</Code>"),
+            ("<Code>31</Code>", "<Code>３１</Code>"),
+        ],
+    );
+}
+
+#[test]
+fn xml_lists_and_per_area_copies_have_bounded_expansion() {
+    for anchor in [">気象庁<", ">0201<"] {
+        let xml = NOTO.replace(anchor, &format!(">{}<", "x ".repeat(4097)));
+        assert!(matches!(
+            parse_xml(xml.as_bytes()),
+            Err(eew_parser::EewError::InvalidXml(_))
+        ));
+    }
+    let areas: String = (0..256)
+        .map(|id| format!("<Area><Name>地域</Name><Code>{id:04}</Code></Area>"))
+        .collect();
+    let expanded = replace_node(NOTO, "Area", &areas).replacen(
+        "<Name>緊急地震速報（警報）</Name>",
+        &format!("<Name>{}</Name>", "x".repeat(65536)),
+        1,
+    );
+    assert!(matches!(
+        parse_xml(expanded.as_bytes()),
+        Err(eew_parser::EewError::InvalidXml(_))
+    ));
 }

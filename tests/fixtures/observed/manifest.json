@@ -94,8 +94,7 @@
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_14_7bfb49.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "c6f36c5c26d423948d92c55fd2675fe20b085ff0e26089e290834595262af683",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/14-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/13-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_15_7e0286.json",
@@ -108,8 +107,7 @@
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_16_8db3d9.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "18fc13d18f62be564291324cc9833f59f86ccf02ab3c480f713edb50fa7d6af9",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/16-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/15-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_17_752c2a.json",
@@ -206,85 +204,73 @@
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_30_f295b1.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "209171ded5ef14a23fbfcc1b82daaac0afda8bee10df0fac5cd410448070382e",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/30-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_31_085e8e.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "744e6ccabc94180f4b06db67b63d80d049edc5fba6e80abe599350ee4d0378bf",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/31-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_32_ad864d.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "52147cc5e8e969b12973eea55f4db33e6d9236cc7c74a3732abea3331305d9d4",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/32-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_33_fb85d6.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "f79700d7d22a7a18332a60d07c98bfd4d88fec7120b260adf66da6bd0293cee8",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/33-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_34_3bb722.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "fcef0ca47309efa287b7e63a42f73f1939b5df8a4623b3be4a5469d4b40bc9b6",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/34-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_35_c337c7.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "c58f0911636b82f6e04aa693a636646f4445b4f18694b3a1ec889bad48f7b8d6",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/35-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_36_c4e8e0.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "3692b512381db4818b823a056fbcf69f6838a79957399a18f62ea37e2d3695a2",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/36-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_37_5b4a9e.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "4914c687de0b8d4d487599242a99ff475689c9409b22347dc116201f3ceb9618",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/37-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_38_14e02d.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "a175582004d908eb7d84577e7a320658f246eedb704f5ca5ee47593dc1a56f21",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/38-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_39_08de8c.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "dfbfb21d30eeaf81b5c5ec21dd7b1fc94572fcfa28424a9c94051daf45c99466",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/39-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_40_079a88.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "b8ff1caa36615431882a565b0a6f1bade6c798b9205a6376aba875be195eb982",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/40-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_41_7f9496.json",
     "kind": "Observed DMDATA JSON",
     "sha256": "6ee8cf5eab5c457a59f8c7d60adeab130deb776528632f37e696ec6a287b87fb",
-    "syntheticXml": "tests/fixtures/synthetic/20261016123810/41-report.xml",
-    "syntheticKind": "Synthetic; derived from converted JSON; NOT original JMA XML"
+    "samePayloadAs": "tests/fixtures/synthetic/20261016123810/29-report.xml"
   },
   {
     "path": "tests/fixtures/observed/20261016123810/VXSE45_RJTD_20261016123810_42_de2da1.json",

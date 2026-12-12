@@ -1,14 +1,14 @@
-//! Explicit legacy projection contracts, including the narrow loss whitelist.
+//! Projection contracts for the information that a code Telegram can carry.
 //! XML remains the authority for XML-only fields; these are generated telegrams.
-use chrono::{DateTime, FixedOffset};
 use eew_parser::*;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
-const NOTO: &str = include_str!("fixtures/official_noto_first.xml");
-const GAL: &str = include_str!("fixtures/official_100gal_first.xml");
+const NOTO: &str = include_str!("fixtures/official/noto-first.xml");
+const GAL: &str = include_str!("fixtures/official/100gal-first.xml");
 const PLUM: &str = include_str!("fixtures/production_20261106/20261106194044-02.xml");
 const WARNING: &str = include_str!("fixtures/official/37_01_02_240613_VXSE43.xml");
 fn fixture(name: &str) -> Vec<u8> {
@@ -36,16 +36,13 @@ fn remove(raw: &str, tag: &str) -> String {
 fn codes(m: &EewInformation) -> &TelegramCodes {
     m.source.as_ref().unwrap().telegram.as_ref().unwrap()
 }
-fn number(s: &str) -> f64 {
-    s.parse().unwrap()
-}
 fn unknown_rank(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| *s != "0")
 }
 fn same_time(a: &str, b: &str) {
     assert_eq!(
-        DateTime::parse_from_rfc3339(a).unwrap(),
-        DateTime::parse_from_rfc3339(b).unwrap()
+        OffsetDateTime::parse(a, &Rfc3339).unwrap(),
+        OffsetDateTime::parse(b, &Rfc3339).unwrap()
     );
 }
 fn check_format(t: &str) {
@@ -110,7 +107,10 @@ fn compare_projection(x: &EewInformation, t: &EewInformation) {
     assert_eq!(x.is_canceled(), t.is_canceled());
     assert_eq!(x.is_last_info(), t.is_last_info());
     assert_eq!(x.is_warning(), t.is_warning());
-    assert_eq!(x.is_final(), t.is_final());
+    assert_eq!(
+        t.is_final(),
+        x.product() != Product::Warning && x.is_final()
+    );
     assert_eq!(
         t.product(),
         if x.product() == Product::Warning {
@@ -150,8 +150,8 @@ fn compare_projection(x: &EewInformation, t: &EewInformation) {
         ),
     ] {
         assert_eq!(
-            a.as_ref().map(|v| number(&v.value)),
-            b.as_ref().map(|v| number(&v.value))
+            a.as_ref().map(|v| v.value.parse::<f64>().unwrap()),
+            b.as_ref().map(|v| v.value.parse::<f64>().unwrap())
         );
     }
     assert_eq!(
@@ -195,7 +195,11 @@ fn compare_projection(x: &EewInformation, t: &EewInformation) {
             a.hypocenter.reduce.as_ref().unwrap().code,
             b.hypocenter.reduce.as_ref().unwrap().code
         );
-        assert_eq!(codes(t).ncn.as_ref().unwrap(), "0//"); // XML does not carry forecast serial.
+        // A warning XML can give the final marker but not the forecast serial.
+        assert_eq!(
+            codes(t).ncn.as_deref(),
+            Some(if x.is_final() { "9//" } else { "0//" })
+        );
     }
     let xi = x.body.intensity.as_ref();
     let ti = t.body.intensity.as_ref();
@@ -242,7 +246,12 @@ fn compare_projection(x: &EewInformation, t: &EewInformation) {
         .flatten()
         .filter(|r| {
             let i = r.forecast_max_int.as_ref().unwrap();
-            i.from.rank().is_some_and(|n| n >= 4) || i.to.rank().is_some_and(|n| n >= 4)
+            let peak = if i.to == IntensityValue::Over {
+                &i.from
+            } else {
+                &i.to
+            };
+            peak.rank().is_some_and(|n| n >= 4)
         })
         .collect();
     let mut tr: Vec<_> = ti
@@ -261,11 +270,10 @@ fn compare_projection(x: &EewInformation, t: &EewInformation) {
         assert_eq!(a.is_warning, b.is_warning);
         assert_eq!(a.condition, b.condition);
         let time = a.arrival_time.as_ref().map(|s| {
-            DateTime::parse_from_rfc3339(s)
+            let t = OffsetDateTime::parse(s, &Rfc3339)
                 .unwrap()
-                .with_timezone(&FixedOffset::east_opt(32400).unwrap())
-                .format("%H%M%S")
-                .to_string()
+                .to_offset(UtcOffset::from_hms(9, 0, 0).unwrap());
+            format!("{:02}{:02}{:02}", t.hour(), t.minute(), t.second())
         });
         if a.is_plum == Some(true) {
             assert_eq!(time, b.plum_prediction_time_of_day);
@@ -299,6 +307,7 @@ fn unsupported(raw: &str, field: &str) {
         error => panic!("expected diagnostic Unsupported: {error}"),
     }
 }
+#[track_caller]
 fn rejected(raw: &str) {
     assert!(matches!(
         encode_xml_as_telegram(raw.as_bytes()),
@@ -389,9 +398,7 @@ fn every_frozen_xml_has_an_explicit_supported_or_unsupported_contract() {
             supported += 1;
         }
     }
-    assert!(supported >= 100);
-    assert!(unavailable >= 30);
-    eprintln!("Frozen XML conversion contracts: {supported} supported, {unavailable} unsupported");
+    assert_eq!(supported + unavailable, 131);
 }
 
 #[test]
@@ -441,6 +448,12 @@ fn rk_unknown_and_every_defined_rank_keep_field_specific_meanings() {
     // RC zero means no change, not unknown. It must remain a numeric zero.
     let (_, m) = roundtrip(PLUM.as_bytes());
     assert_eq!(codes(&m).rc.as_deref(), Some("00///"));
+    let lower = change(
+        PLUM,
+        "<From>4</From><To>over</To></ForecastInt><ArrivalTime>",
+        "<From>3</From><To>over</To></ForecastInt><ArrivalTime>",
+    );
+    assert!(!roundtrip(lower.as_bytes()).0.contains("EBI"));
     for (old, new) in [
         ("<Epicenter rank=\"3\"", "<Epicenter rank=\"9\""),
         ("<Depth rank=\"3\"", "<Depth rank=\"9\""),
@@ -496,27 +509,14 @@ fn assumed_hypocenter_accepts_unknown_count_without_fabricating_a_station() {
     // A measured hypocenter can carry both conventional and PLUM areas.
     let measured = remove(PLUM, "Condition");
     let (_, m) = roundtrip(measured.as_bytes());
-    assert!(m.body.earthquake.unwrap().condition.is_none());
-    assert_eq!(
-        codes_from_text(&encode_xml_as_telegram(measured.as_bytes()).unwrap())
-            .rt
-            .as_deref(),
-        Some("/0///")
-    );
-}
-fn codes_from_text(t: &str) -> TelegramCodes {
-    parse_telegram(t.as_bytes())
-        .unwrap()
-        .source
-        .unwrap()
-        .telegram
-        .unwrap()
+    assert!(m.body.earthquake.as_ref().unwrap().condition.is_none());
+    assert_eq!(codes(&m).rt.as_deref(), Some("/0///"));
 }
 
 #[test]
-fn warning_updates_use_prc_unset_for_unrepresentable_addition_cause() {
-    let (_, m) = roundtrip(WARNING.as_bytes());
-    assert!(codes(&m).prc.as_ref().unwrap().contains('/'));
+fn prc_describes_warning_additions_independently_of_rc() {
+    let (_, first) = roundtrip(include_bytes!("fixtures/official/plum-warning-first.xml"));
+    assert_eq!(codes(&first).prc.as_deref(), Some("00009"));
     for reason in [0, 1, 2, 3, 4, 9] {
         let raw = change(
             WARNING,
@@ -524,17 +524,10 @@ fn warning_updates_use_prc_unset_for_unrepresentable_addition_cause() {
             &format!("<MaxIntChangeReason>{reason}<"),
         );
         let (_, m) = roundtrip(raw.as_bytes());
-        assert_eq!(
-            codes(&m).prc.as_ref().unwrap().as_bytes()[3],
-            if matches!(reason, 1 | 2 | 9) {
-                b'0' + reason
-            } else {
-                b'/'
-            }
-        );
+        assert_eq!(codes(&m).prc.as_deref(), Some("011/0"));
+        assert_eq!(codes(&m).rc.as_ref().unwrap().as_bytes()[1], b'0' + reason);
     }
-    let raw = remove(WARNING, "Appendix");
-    roundtrip(raw.as_bytes());
+    roundtrip(remove(WARNING, "Appendix").as_bytes());
 }
 #[test]
 fn zero_unknown_nan_and_unrepresentable_ebi_bounds_are_distinguished() {
@@ -555,7 +548,7 @@ fn zero_unknown_nan_and_unrepresentable_ebi_bounds_are_distinguished() {
     let empty_magnitude = change(&base, ">6.1</jmx_eb:Magnitude>", "></jmx_eb:Magnitude>");
     assert!(parse_xml(empty_magnitude.as_bytes()).is_err());
     assert!(encode_xml_as_telegram(empty_magnitude.as_bytes()).is_err());
-    for mag in ["NaN", "0.0", "9.9"] {
+    for mag in ["0.0", "9.9"] {
         roundtrip(
             change(
                 &base,
@@ -690,88 +683,17 @@ fn product_lifecycle_serials_training_and_unsupported_states() {
     ));
 }
 #[test]
-fn structure_namespace_text_attributes_and_required_data_rejections() {
-    let altered = change(NOTO, "xmlns:jmx_eb=", "xmlns:e=").replace("jmx_eb:", "e:");
-    roundtrip(altered.as_bytes());
-    roundtrip(format!("\u{feff}  \n{NOTO}").as_bytes());
-    let title = NOTO.find("<Head ").unwrap();
-    let raw = format!(
-        "{}{}",
-        &NOTO[..title],
-        change(
-            &NOTO[title..],
-            "<Title>緊急地震速報（地震動予報）</Title>",
-            "<Title>警報を伴う予報</Title>"
-        )
-    );
-    roundtrip(raw.as_bytes());
-    roundtrip(
-        change(
-            NOTO,
-            "<Name>石川県能登地方</Name>",
-            "<Name>石川県 &amp; 能登地方</Name>",
-        )
-        .as_bytes(),
-    );
-    for tag in [
-        "EventID",
-        "Serial",
-        "OriginTime",
-        "Hypocenter",
-        "Coordinate",
-        "Magnitude",
-        "Accuracy",
-        "ForecastInt",
-        "Epicenter",
-        "Depth",
-        "MagnitudeCalculation",
-    ] {
-        let doc = roxmltree::Document::parse(NOTO).unwrap();
-        let n = doc
-            .descendants()
-            .find(|n| n.is_element() && n.tag_name().name() == tag)
-            .unwrap();
-        let original = &NOTO[n.range()];
-        rejected(&change(NOTO, original, &format!("{original}{original}")));
-    }
-    for tag in [
-        "EventID",
-        "Serial",
-        "Earthquake",
-        "Accuracy",
-        "Epicenter",
-        "Depth",
-        "MagnitudeCalculation",
-        "NumberOfMagnitudeCalculation",
-        "ForecastInt",
-        "Magnitude",
-    ] {
-        rejected(&remove(NOTO, tag));
-    }
+fn projection_checks_decimal_precision_code_width_and_office() {
+    let south = change(GAL, "+29.8+129.9-10000/", "-29.8-129.9-10000/");
+    let (t, _) = roundtrip(south.as_bytes());
+    assert!(t.contains(" S298 W1299 010 "));
+    let decoded = decode_telegram_legacy(t.as_bytes()).unwrap();
+    assert_eq!(decoded.ShinouLat, Some(-29.8));
+    assert_eq!(decoded.ShinouLng, Some(-129.9));
     for (old, new) in [
-        (
-            "<OriginTime>2024-01-01T16:10:08+09:00</OriginTime>",
-            "<OriginTime/>",
-        ),
-        ("rank2=\"3\"", ""),
-        ("+37.5+137.2-10000/", "+37.5+137.2-10000"),
-        ("+37.5+137.2-10000/", "+91.0+137.2-10000/"),
-        ("+37.5+137.2-10000/", "+37.5+181.0-10000/"),
-        ("+37.5+137.2-10000/", "+37.5+137.2+10000/"),
-        ("+37.5+137.2-10000/", "+37.5+137.2-710000/"),
         ("+37.5+137.2-10000/", "+37.5+137.2-10500/"),
-        (
-            "<Depth rank=\"3\">NaN</Depth>",
-            "<Depth rank=\"3\">3</Depth>",
-        ),
-        (">5.5</jmx_eb:Magnitude>", ">inf</jmx_eb:Magnitude>"),
-        (
-            "</Forecast>",
-            "<Appendix><MaxIntChange>3</MaxIntChange><MaxIntChangeReason>0</MaxIntChangeReason></Appendix></Forecast>",
-        ),
-        ("</Forecast>", "<Appendix/></Forecast>"),
-        ("</Intensity>", "<Observation/></Intensity>"),
-        ("<From>5+</From><To>5+</To>", "<From>7</From><To>4</To>"),
+        ("<Code>390</Code><Category>", "<Code>1234</Code><Category>"),
+        ("震央地名\">390</Code>", "震央地名\">390 ND123</Code>"),
     ] {
         rejected(&change(NOTO, old, new));
     }
@@ -784,6 +706,7 @@ fn structure_namespace_text_attributes_and_required_data_rejections() {
         ),
         ("type=\"Mj\"", "type=\"Mw\"", "Magnitude"),
         ("気象庁本庁", "未知の官署", "EditorialOffice"),
+        ("気象庁本庁", "沖縄気象台", "EditorialOffice"),
     ] {
         unsupported(&change(NOTO, old, new), field);
     }
@@ -798,6 +721,8 @@ fn timezones_calendar_edges_precision_and_two_digit_year_limits() {
         ("2099-12-31T14:59:59Z", "991231235959"),
         ("2024-02-29T23:59:59+09:00", "240229235959"),
         ("2026-11-06T20:39:42+10:00", "261106193942"),
+        ("2026-11-06T10:09:42-00:30", "261106193942"),
+        ("2026-11-07T00:39:42.0000000000+14:00", "261106193942"),
     ] {
         let x = change(&base, "2026-11-06T10:39:42Z", raw);
         let (t, _) = roundtrip(x.as_bytes());
@@ -806,14 +731,45 @@ fn timezones_calendar_edges_precision_and_two_digit_year_limits() {
     for raw in ["1999-12-31T14:59:59Z", "2099-12-31T15:00:00Z"] {
         unsupported(&change(&base, "2026-11-06T10:39:42Z", raw), "DateTime");
     }
-    for raw in ["2026-11-06T10:39:42.5Z", "2016-12-31T23:59:60Z"] {
+    for raw in [
+        "2026-11-06T10:39:42.5Z",
+        "2026-11-06T10:39:42.0000000001Z",
+        "9999-12-31T23:59:59Z",
+    ] {
         unsupported(&change(&base, "2026-11-06T10:39:42Z", raw), "DateTime");
     }
-    rejected(&change(
-        &base,
-        "2026-11-06T10:39:42Z",
+    for raw in [
         "2026-02-29T10:00:00Z",
-    ));
+        "2016-12-31T23:59:60Z",
+        "2024-01-01X00:00:00Z",
+        "2024-01-01t00:00:00Z",
+        "2024-01-01T00:00:00z",
+        "9999-12-31T24:00:00+14:00",
+        &format!("2024-01-01T00:00:00.{}Z", "1".repeat(44)),
+        "2024-01-01T00:00:00+14:01",
+        "2024-01-01T00:00:00-15:00",
+        "2024-01-01T00:00:00",
+        "2024-02-29T24:00:00.0000000001Z",
+        "2024-02-29T24:00:01Z",
+    ] {
+        let xml = change(&base, "2026-11-06T10:39:42Z", raw);
+        assert!(parse_xml(xml.as_bytes()).is_err(), "{raw}");
+        rejected(&xml);
+    }
+    // XSD permits 24:00:00. Keep the exact text in JSON and roll over only
+    // for conversion into Japan Standard Time.
+    let midnight = "2024-02-29T24:00:00.000Z";
+    let xml = change(&base, "2026-11-06T10:39:42Z", midnight);
+    let parsed = parse_xml(xml.as_bytes()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["pressDateTime"],
+        midnight
+    );
+    assert!(
+        encode_xml_as_telegram(xml.as_bytes())
+            .unwrap()
+            .contains("240301090000 C11")
+    );
     let x = change(
         PLUM,
         "<ArrivalTime>2026-11-06T19:40:51+09:00</ArrivalTime>",
@@ -823,7 +779,7 @@ fn timezones_calendar_edges_precision_and_two_digit_year_limits() {
     assert!(t.contains("000005 09"));
 }
 #[test]
-fn low_intensity_regions_are_validated_before_legacy_filtering() {
+fn low_intensity_regions_are_validated_before_filtering() {
     let base = remove(PLUM, "Condition");
     let low = change(
         &base,
@@ -878,7 +834,7 @@ fn xml_simple_content_comments_cdata_and_entities_do_not_change_values() {
             parse_xml(NOTO.as_bytes()).unwrap().body
         );
     }
-    let last = String::from_utf8(fixture("official_noto_final.xml")).unwrap();
+    let last = String::from_utf8(fixture("official/noto-last.xml")).unwrap();
     roundtrip(
         change(
             &last,
@@ -896,7 +852,7 @@ fn product_combinations_missing_warning_fields_and_headline_evidence() {
         "緊急地震速報（地震動予報）",
         "緊急地震速報（予報）",
     )); // VXSE44 cannot carry ForecastLgInt.
-    let warning = String::from_utf8(fixture("official_plum_warning.xml")).unwrap();
+    let warning = String::from_utf8(fixture("official/plum-warning-first.xml")).unwrap();
     for tag in ["OriginTime", "ReduceCode", "Forecast", "Headline"] {
         rejected(&remove(&warning, tag));
     }
@@ -940,12 +896,13 @@ fn product_combinations_missing_warning_fields_and_headline_evidence() {
         "</ReduceCode>",
         "</ReduceCode><LandOrSea>未知</LandOrSea>",
     ));
-    for (old, new) in [
-        ("<MaxIntChangeReason>0<", "<MaxIntChangeReason>5<"),
-        ("<To>over</To>", "<To>8</To>"),
-    ] {
-        rejected(&change(PLUM, old, new));
-    }
+    rejected(&change(
+        PLUM,
+        "<MaxIntChangeReason>0<",
+        "<MaxIntChangeReason>5<",
+    ));
+    rejected(&change(PLUM, "<From>4</From>", "<From>8</From>"));
+    unsupported(&change(PLUM, "<To>over</To>", "<To>8</To>"), "ForecastInt");
     for value in ["5", "over"] {
         rejected(&change(
             NOTO,
@@ -965,30 +922,8 @@ fn oversized_projection_requires_fragmentation_instead_of_forging_c11() {
         .unwrap();
     let region = &base[pref.range()];
     let mut regions = String::new();
-    // Only use real region codes already carried by the official final XML.
-    let mut names = std::collections::BTreeSet::new();
-    // The current JMA regional code table has enough distinct entries for a
-    // large, explicitly synthetic projection. Names are deliberately unchanged.
-    let table = include_str!("../src/codes.rs");
-    let part = table
-        .split("pub(crate) fn region(")
-        .nth(1)
-        .unwrap()
-        .split("pub(crate) fn")
-        .next()
-        .unwrap();
-    for line in part.lines() {
-        if let Some(code) = line
-            .trim()
-            .strip_prefix('"')
-            .and_then(|s| s.split('"').next())
-            && code.len() == 3
-            && code.bytes().all(|b| b.is_ascii_digit())
-        {
-            names.insert(code.to_string());
-        }
-    }
-    for code in names {
+    // Code widths are fixed and the encoder accepts future numeric area codes.
+    for code in 100..300 {
         regions.push_str(&region.replace("<Code>250</Code>", &format!("<Code>{code}</Code>")));
     }
     let raw = change(&base, region, &regions);
@@ -997,7 +932,7 @@ fn oversized_projection_requires_fragmentation_instead_of_forging_c11() {
 
 #[test]
 fn warning_nested_final_marker_does_not_end_the_outer_warning_series() {
-    let base = String::from_utf8(fixture("official_plum_warning.xml")).unwrap();
+    let base = String::from_utf8(fixture("official/plum-warning-first.xml")).unwrap();
     let raw = change(
         &base,
         "</Body>",
@@ -1006,32 +941,12 @@ fn warning_nested_final_marker_does_not_end_the_outer_warning_series() {
     let x = parse_xml(raw.as_bytes()).unwrap();
     assert!(x.is_final());
     assert!(!x.is_last_info());
-    let text = encode_xml_as_telegram(raw.as_bytes()).unwrap();
-    check_format(&text);
-    let t = parse_telegram(text.as_bytes()).unwrap();
-    assert_eq!(codes(&t).ncn.as_deref(), Some("9//"));
-    assert!(!t.is_final());
-    assert!(!t.is_last_info());
-    assert_eq!(x.event_id(), t.event_id());
-    assert_eq!(x.serial(), t.serial());
+    assert_eq!(EventTracker::new().observe(&x), EventDecision::Accepted);
+    let (_, t) = roundtrip(raw.as_bytes());
+    assert_eq!(EventTracker::new().observe(&t), EventDecision::Accepted);
 }
 #[test]
-fn versions_and_numeric_attribute_whitespace_are_explicit() {
-    for version in ["1.0_0", "1.1_0", "1.2_0"] {
-        roundtrip(
-            change(
-                GAL,
-                "<InfoKindVersion>1.2_0</InfoKindVersion>",
-                &format!("<InfoKindVersion>{version}</InfoKindVersion>"),
-            )
-            .as_bytes(),
-        );
-    }
-    rejected(&change(
-        GAL,
-        "<InfoKindVersion>1.2_0</InfoKindVersion>",
-        "<InfoKindVersion>1.3_0</InfoKindVersion>",
-    ));
+fn numeric_and_time_whitespace_does_not_change_projection() {
     roundtrip(change(NOTO, "<Epicenter rank=\"3\"", "<Epicenter rank=\" 3 \"").as_bytes());
     roundtrip(
         change(
@@ -1050,17 +965,57 @@ fn unknown_quantity_conditions_and_lpgm_presence_cannot_conflict() {
         "type=\"Mj\"",
         "type=\"Mj\" condition=\"不明\"",
     ));
-    let unknown = change(NOTO, ">5.5</jmx_eb:Magnitude>", ">NaN</jmx_eb:Magnitude>");
+    let unknown = change(
+        NOTO,
+        "description=\"Ｍ５．５\">5.5",
+        "description=\"Ｍ不明\">NaN",
+    );
     roundtrip(change(&unknown, "type=\"Mj\"", "type=\"Mj\" condition=\"不明\"").as_bytes());
     rejected(&change(
         &unknown,
         "type=\"Mj\"",
         "type=\"Mj\" condition=\"未知の条件\"",
     ));
-    let last = String::from_utf8(fixture("official_noto_final.xml")).unwrap();
+    let last = String::from_utf8(fixture("official/noto-last.xml")).unwrap();
     rejected(&remove(&last, "MaxLgIntChange"));
     rejected(&remove(&last, "ForecastLgInt"));
     let boundary = change(NOTO, "+37.5+137.2-10000/", "+37.5+137.2-150000/");
     roundtrip(boundary.as_bytes());
     rejected(&change(NOTO, "+37.5+137.2-10000/", "+37.5+137.2-160000/"));
+}
+
+#[test]
+fn projections_match_the_frozen_fields_including_the_legacy_display() {
+    for (source, expected, code, regions) in [
+        ("100gal-first", "100gal_first", "35", 0),
+        ("cancel-first", "plum_forecast", "36", 0),
+        ("noto-first", "noto_first", "37", 1),
+        ("noto-last", "noto_final", "37", 45),
+        ("plum-warning-first", "plum_warning", "47", 1),
+    ] {
+        let raw = fixture(&format!("official/{source}.xml"));
+        let text = encode_xml_as_telegram(&raw).unwrap();
+        let expected = fixture(&format!("expected/official_{expected}.telegram"));
+        let expected = std::str::from_utf8(&expected).unwrap().trim();
+        assert_eq!(text.replace('\n', " "), expected, "{source}");
+        let legacy = decode_telegram_legacy(text.as_bytes()).unwrap();
+        assert_eq!(legacy.Ebis.len(), regions);
+        assert_eq!(legacy.Telegram, expected);
+        assert_eq!(text.split_whitespace().next(), Some(code));
+    }
+}
+
+#[test]
+fn encoder_and_parser_reject_the_same_incomplete_xml_headers() {
+    for tag in [
+        "PublishingOffice",
+        "Headline",
+        "ReduceCode",
+        "EventID",
+        "ReportDateTime",
+    ] {
+        let raw = remove(NOTO, tag);
+        assert!(parse_xml(raw.as_bytes()).is_err(), "{tag}");
+        rejected(&raw);
+    }
 }

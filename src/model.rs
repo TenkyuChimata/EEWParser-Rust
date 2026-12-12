@@ -63,6 +63,22 @@ text_enum!(IntensityValue { Zero => "0", One => "1", Two => "2", Three => "3", F
 text_enum!(LgIntensityValue { Zero => "0", One => "1", Two => "2", Three => "3", Four => "4", Over => "over", Unknown => "不明" });
 
 impl IntensityValue {
+    // JMA instrumental intensity to class, shared by K and EIP.
+    pub(crate) fn from_measured(v: f64) -> Self {
+        match v {
+            v if v < 0.5 => Self::Zero,
+            v if v < 1.5 => Self::One,
+            v if v < 2.5 => Self::Two,
+            v if v < 3.5 => Self::Three,
+            v if v < 4.5 => Self::Four,
+            v if v < 5.0 => Self::FiveLower,
+            v if v < 5.5 => Self::FiveUpper,
+            v if v < 6.0 => Self::SixLower,
+            v if v < 6.5 => Self::SixUpper,
+            _ => Self::Seven,
+        }
+    }
+
     pub fn rank(&self) -> Option<u8> {
         Some(match self {
             Self::Zero => 0,
@@ -118,8 +134,7 @@ impl EewInformation {
             self.header
                 .information_type
                 .as_deref()
-                .map(Product::from_control_title)
-                .unwrap_or_default()
+                .map_or_default(Product::from_control_title)
         } else {
             self.product
         }
@@ -283,6 +298,31 @@ pub struct CoordinateAxis {
     pub text: String,
     pub value: String,
 }
+impl CoordinateAxis {
+    pub(crate) fn new(raw: &str, latitude: bool) -> Self {
+        let negative = raw.starts_with('-');
+        let suffix = if latitude {
+            if negative { 'S' } else { 'N' }
+        } else if negative {
+            'W'
+        } else {
+            'E'
+        };
+        // Four places is the usual display convention, not a precision limit.
+        // Preserve every supplied decimal digit instead of rounding to four places.
+        let unsigned = raw.trim_start_matches(['+', '-']);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let whole = whole.trim_start_matches('0');
+        let whole = if whole.is_empty() { "0" } else { whole };
+        let sign = if negative { "-" } else { "" };
+        let value = format!("{sign}{whole}.{fraction:0<4}");
+        Self {
+            text: format!("{unsigned}˚{suffix}"),
+            value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QuantityBound {
     #[serde(rename = "lower")]
@@ -302,8 +342,29 @@ pub struct Quantity {
     pub condition: Option<String>,
 }
 impl Quantity {
+    pub(crate) fn depth(value: Option<String>) -> Self {
+        let condition = match value.as_deref() {
+            None => Some("不明"),
+            Some("0") => Some("ごく浅い"),
+            Some("700") => Some("７００ｋｍ以上"),
+            _ => None,
+        }
+        .map(str::to_owned);
+        Self {
+            kind: "深さ".into(),
+            unit: "km".into(),
+            bound: None,
+            value,
+            condition,
+        }
+    }
+
     pub fn value_f64(&self) -> Option<f64> {
-        self.value.as_deref()?.parse().ok()
+        self.value
+            .as_deref()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
